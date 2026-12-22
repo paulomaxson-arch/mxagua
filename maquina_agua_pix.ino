@@ -1,0 +1,1389 @@
+/*
+  MX Água — Moedeiro + Pix na mesma ESP32 (substitui o Sonoff)
+  ----------------------------------------------------------------
+  - Conta os pulsos do moedeiro (fio BRANCO / COIN) — cada pulso = R$ 0,25
+  - Recebe o Pix pelo QR estático do Mercado Pago (Orders API)
+  - A ESP32 segura o relé pelo tempo certo, fechando a bobina da contatora 220 V
+
+  NOVO: PÁGINA DE CONFIGURAÇÃO PELO CELULAR (sem levar a placa no computador)
+  - Conecte o celular no MESMO Wi-Fi da máquina e abra:  http://mxagua.local
+    (se não abrir, use o IP que aparece no Monitor Serial ou no app do roteador)
+  - Usuário: admin   Senha: a de SENHA_PAGINA abaixo
+  - Na página você muda: tempo do garrafão, valor do Pix, modo proporcional,
+    espera depois da última moeda, e tem botão de teste para liberar água.
+  - Tudo fica salvo na placa, mesmo se faltar energia.
+  - Também dá para atualizar o código pela página (Atualizar firmware):
+    no Arduino IDE use Sketch > Exportar binário compilado e envie o arquivo .bin.
+
+  BOTÃO MANUAL (PINO_BOTAO = pino 8)
+  - Um toque liga a água, outro toque desliga. Sem moeda, sem Pix.
+  - Desliga sozinho no tempo de um garrafão cheio (o mesmo ajustado na página).
+  - Cada liberação manual vai para a planilha como "manual", com o tempo real.
+  - Ligação: um fio do botão no PINO_BOTAO, o outro no GND.
+  - Valor quebrado (ex.: R$ 1,00): sai sozinho 30 s depois da última moeda.
+
+  NOVO: PROTEÇÃO CONTRA TRAVAMENTO E AVISO SEM INTERNET
+  - Watchdog: se o programa travar por 30 s, a placa reinicia sozinha.
+  - Vigia das tarefas: se a parte do Pix, do Blynk ou dos relatórios parar de
+    responder por alguns minutos, ou se o Wi-Fi ficar 10 min fora, a placa
+    reinicia — mas NUNCA no meio de uma liberação de água.
+  - Reinício preventivo uma vez por dia (padrão 4h da manhã, sem cliente).
+  - Avisos no celular pelo Blynk: "MX Agua ficou offline" (aviso do próprio
+    Blynk quando a placa some), "voltou a internet" (dizendo quanto tempo ficou
+    fora) e "reiniciou" (dizendo o motivo: falta de energia, travamento etc.).
+
+  NOVO: LÂMPADA DO POSTE
+  - Segundo módulo relé no PINO_LAMPADA. Liga e desliga pelo app Blynk ou pela
+    página local, e tem modo automático por horário (ex.: acende 18h, apaga 6h).
+  - Se você ligar/desligar na mão, vale até o próximo horário programado.
+  - SENSOR DE PRESENÇA: a partir da "hora do sensor" (ex.: 23h) até a hora de
+    apagar (ex.: 6h), a lâmpada fica apagada e só acende quando o sensor vê
+    alguém, ficando acesa alguns minutos (ex.: 3 min) depois do último movimento.
+    Exemplo: 18h às 23h acesa direto; 23h às 6h só com presença; 6h apaga.
+  - Sensor PIR HC-SR501: VCC no 12 V (ele aceita 4,5 a 20 V), GND no GND,
+    OUT no PINO_SENSOR. Para uso ao tempo, use um sensor PIR próprio para área
+    externa ou proteja o HC-SR501 dentro de uma caixinha com a lente para fora.
+
+  NOVO: CAMPAINHA
+  - Botão do lado de fora: o cliente aperta e chega notificação no celular
+    (app Blynk) e a Alexa avisa em voz alta (pelo serviço Voice Monkey).
+  - Ligação: um fio do botão no PINO_CAMPAINHA, o outro no GND. Só isso.
+  - Para não virar brincadeira, só avisa de novo depois de 20 segundos.
+
+  NOVO: PAINEL DE RELATÓRIOS (de qualquer lugar)
+  - Cada venda (moeda, Pix ou liberação pelo app) é enviada para uma planilha
+    Google com data, hora, tipo, valor e tempo de água.
+  - O painel (arquivo painel_mxagua_apps_script.gs) mostra tudo num link que
+    abre no celular: hoje, semana, mês, moeda x Pix, gráfico e lista de vendas.
+  - Se a internet cair, as vendas ficam guardadas na placa e são enviadas depois.
+
+  NOVO: ACESSO DE QUALQUER LUGAR PELO APP BLYNK (celular, 4G, viajando)
+  - Botão "Liberar garrafão", botão "Parar água", ajuste do tempo, do valor
+    do Pix e do modo proporcional, e um painel com o status da máquina.
+  - Veja o passo a passo de configuração do Blynk no fim deste arquivo.
+
+  Bibliotecas (Gerenciador de Bibliotecas do Arduino IDE):
+  - ArduinoJson
+  - Blynk  (de Volodymyr Shymanskyy)
+  Placa: "ESP32 Dev Module" (ESP32 comum)  ou  "ESP32S3 Dev Module" (ESP32-S3).
+  TROCAR PARA A ESP32-S3: é o MESMO código. No Arduino IDE só escolha a placa
+  "ESP32S3 Dev Module", Flash Size 16MB, e grave. Os pinos mudam sozinhos:
+  relé no GPIO 4 e moedeiro no GPIO 5. Depois ajuste tempo e valor pela página.
+
+  ATENÇÃO: ainda não testado na bancada. Teste com uma lâmpada no lugar
+  da contatora antes de ligar na máquina.
+*/
+
+// ---- Blynk: copie estas 3 linhas do console do Blynk (Device Info) ----
+#define BLYNK_TEMPLATE_ID   "TMPL2WBnk1mgh"
+#define BLYNK_TEMPLATE_NAME "MX Agua"
+#define BLYNK_AUTH_TOKEN    "SEU_TOKEN_BLYNK"
+#define BLYNK_PRINT Serial
+
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <Update.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <hal/gpio_ll.h>
+#include <esp_task_wdt.h>
+#include <base64.h>
+#include <mbedtls/md5.h>
+
+// ======================= CONFIGURAÇÕES FIXAS =======================
+
+const char* WIFI_SSID  = "SEU_WIFI";
+const char* WIFI_SENHA = "SUA_SENHA_WIFI";
+
+const char* MP_ACCESS_TOKEN    = "SEU_ACCESS_TOKEN_MERCADO_PAGO";
+const char* MP_EXTERNAL_POS_ID = "MXAGUA001CX01";
+
+const char* SENHA_PAGINA = "troque_esta_senha";   // troque por uma senha sua
+
+// Campainha na Alexa: cole aqui o link de anúncio gerado no site do Voice Monkey
+// (deixe vazio "" se ainda não configurou a Alexa)
+const char* URL_ALEXA = "";
+const unsigned long INTERVALO_CAMPAINHA_MS = 20000;
+
+// Painel de relatórios (Google Apps Script) — veja o passo a passo no arquivo .gs
+const char* URL_RELATORIO   = "SUA_URL_DO_APPS_SCRIPT";
+const char* CHAVE_RELATORIO = "SUA_CHAVE_RELATORIO";  // a mesma CHAVE_MAQUINA do arquivo .gs
+
+// Foto da câmera a cada venda (DVR Hikvision na mesma rede)
+// No DVR: Configuração > Sistema > Segurança > Autenticação web = "digest/basic".
+// Crie no DVR um usuário só de visualização e coloque aqui. Deixe DVR_USUARIO vazio "" para desligar.
+const char* DVR_IP      = "IP_DO_DVR";
+const int   DVR_CANAL   = 2;              // câmera "Moedeiro 2"
+const char* DVR_USUARIO = "usuario_do_dvr";   // usuário do DVR (só visualização)
+const char* DVR_SENHA   = "senha_do_dvr";                // coloque aqui a senha do mxagua_view
+
+// Os pinos se ajustam sozinhos conforme a placa escolhida no Arduino IDE.
+// Na ESP32-S3 os pinos 26 a 37 são da memória interna e NÃO podem ser usados.
+#if CONFIG_IDF_TARGET_ESP32S3
+const int  PINO_RELE  = 4;           // ESP32-S3: relé no GPIO 4
+const int  PINO_MOEDA = 5;           // ESP32-S3: fio branco do moedeiro no GPIO 5
+const int  PINO_CAMPAINHA = 6;       // ESP32-S3: botão da campainha no GPIO 6
+const int  PINO_LAMPADA   = 7;       // ESP32-S3: relé da lâmpada do poste no GPIO 7
+const int  PINO_BOTAO     = 8;       // ESP32-S3: botão LIBERAR no GPIO 8
+const int  PINO_SENSOR    = 9;       // ESP32-S3: saída OUT do sensor de presença no GPIO 9
+#else
+const int  PINO_RELE  = 26;          // ESP32 comum: relé no GPIO 26
+const int  PINO_MOEDA = 14;          // ESP32 comum: fio branco do moedeiro no GPIO 14
+const int  PINO_CAMPAINHA = 25;      // ESP32 comum: botão da campainha no GPIO 25
+const int  PINO_LAMPADA   = 33;      // ESP32 comum: relé da lâmpada do poste no GPIO 33
+const int  PINO_BOTAO     = 27;      // ESP32 comum: botão LIBERAR no GPIO 27
+const int  PINO_SENSOR    = 32;      // ESP32 comum: saída OUT do sensor de presença no GPIO 32
+#endif
+// Botão manual (pino PINO_BOTAO): um toque liga a água, outro toque desliga.
+// Se ninguém apertar de novo, desliga sozinho no tempo de um garrafão cheio
+// (tempoGarrafaoMs, o mesmo ajustado na página).
+const bool RELE_ATIVO_EM_LOW = true;      // módulos de relé azuis (2/4/8 canais) ligam com LOW;
+                                          // se o relé funcionar ao contrário no teste, troque para false
+
+// Proteção contra travamento
+const int           WDT_SEGUNDOS          = 30;     // trava por 30 s = reinicia
+const unsigned long TAREFA_TRAVADA_MS     = 180000; // tarefa sem responder por 3 min = reinicia
+const unsigned long WIFI_FORA_REINICIA_MS = 600000; // Wi-Fi fora por 10 min = reinicia
+const int           REINICIO_DIARIO_HORA  = 4;      // reinício preventivo às 4h (-1 = desliga)
+
+const int           PULSOS_GARRAFAO       = 6;     // R$ 1,50 = 6 pulsos de R$ 0,25
+const unsigned long FILTRO_PULSO_MS       = 20;
+const unsigned long INTERVALO_CONSULTA_MS = 3000;
+const unsigned long RENOVAR_PEDIDO_MS     = 180000;  // sem pagamento por 3 min = abre pedido novo (QR nunca fica em zero)
+
+// ============ CONFIGURAÇÕES QUE VOCÊ MUDA PELA PÁGINA ============
+// (estes são só os valores iniciais; depois vale o que estiver salvo)
+unsigned long tempoGarrafaoMs    = 45000;  // 45 s
+bool          lampadaAuto        = true;   // acende e apaga sozinha pelo horário
+int           lampadaHoraLiga    = 1080;   // acende às 18:00 (minutos do dia)
+int           lampadaHoraDesliga = 360;    // apaga às 06:00
+int           lampadaHoraSensor  = 1380;   // a partir das 23:00 só acende com presença (-1 = sem sensor)
+int           sensorMinutos      = 3;      // minutos acesa depois do último movimento
+float         valorPix           = 2.00;
+bool          modoProporcional   = true;
+unsigned long esperaFimMoedasMs  = 30000;   // libera sozinho 30 s após a última moeda
+// =================================================================
+
+portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+volatile int           pulsosMoeda   = 0;
+volatile unsigned long ultimoPulsoMs = 0;
+volatile int           pixPagos      = 0;
+volatile bool          renovarPedido = false;   // valor do Pix mudou
+
+// Comandos que chegam do app Blynk (executados no loop, com segurança)
+volatile int           liberarRemoto = 0;
+volatile bool          pararRemoto   = false;
+volatile bool          salvarRemoto  = false;
+
+// Campainha
+volatile bool          campainhaCelular = false;
+// Aviso de venda no celular (evento "venda" do Blynk)
+volatile bool          avisoVenda = false;
+char                   textoAvisoVenda[64] = "";
+portMUX_TYPE           muxAviso = portMUX_INITIALIZER_UNLOCKED;
+volatile bool          campainhaAlexa   = false;
+unsigned long          ultimaCampainha  = 0;
+unsigned long          botaoApertadoDesde = 0;
+
+int           credito          = 0;
+bool          liberando        = false;
+unsigned long inicioLiberacao  = 0;
+unsigned long duracaoLiberacao = 0;
+bool          liberandoManual  = false;   // água ligada pelo botão do pino 8
+unsigned long inicioManual     = 0;
+unsigned long totalMoedasPulsos = 0;  // contador desde que ligou
+unsigned long totalPix          = 0;
+
+// ---------------- Registro de vendas ----------------
+struct Venda {
+  char     tipo;      // 'M' = moeda, 'P' = Pix, 'A' = liberado pelo app
+  uint32_t centavos;
+  uint32_t segundos;  // tempo de água liberado
+  uint32_t quando;    // data/hora (epoch); 0 = sem relógio, usa a hora de chegada
+};
+QueueHandle_t filaVendas;
+
+// Versão do programa (aparece na página, na seção Sistema)
+const char* FIRMWARE_VERSAO = "18/12/2026 - V8: Pix renova a cada 3 min sem pagamento";
+
+// Histórico curto de eventos (aparece na página, na seção Últimos eventos)
+const int LOG_MAX = 12;
+String logEventos[LOG_MAX];
+int    logPos = 0;
+void logar(const String& s) {          // só é chamada pelo loop principal
+  logEventos[logPos] = String(millis() / 1000) + " s: " + s;
+  logPos = (logPos + 1) % LOG_MAX;
+}
+
+// ---- Vendas guardadas na memória da placa: se ela reiniciar sem internet, não perde ----
+uint32_t filaTail = 0, filaHead = 0;     // posições da fila (gravadas no flash)
+uint32_t diaAtualTotal = 0;              // dia do ano dos totais de hoje
+uint32_t moedasHojeC = 0, pixHojeC = 0;  // totais de hoje, em centavos
+
+void filaGravar(const Venda& v) {
+  Preferences p; p.begin("fila", false);
+  char k[12]; snprintf(k, sizeof k, "v%lu", (unsigned long)filaHead);
+  p.putBytes(k, &v, sizeof(Venda));
+  filaHead++;
+  p.putUInt("h", filaHead);
+  p.end();
+}
+
+void filaApagar() {                      // chamada depois que a planilha confirmou
+  Preferences p; p.begin("fila", false);
+  char k[12]; snprintf(k, sizeof k, "v%lu", (unsigned long)filaTail);
+  p.remove(k);
+  filaTail++;
+  p.putUInt("t", filaTail);
+  p.end();
+}
+
+void contarDia(char tipo, uint32_t centavos) {
+  struct tm t;
+  int dia = getLocalTime(&t, 10) ? t.tm_yday : -1;
+  if (dia >= 0 && (uint32_t)dia != diaAtualTotal) { diaAtualTotal = dia; moedasHojeC = 0; pixHojeC = 0; }
+  if (tipo == 'M') moedasHojeC += centavos;
+  else if (tipo == 'P') pixHojeC += centavos;
+  Preferences p; p.begin("dia", false);
+  p.putUInt("dia", diaAtualTotal); p.putUInt("m", moedasHojeC); p.putUInt("p", pixHojeC);
+  p.end();
+}
+
+Preferences memPix;
+Preferences memConfig;
+WebServer servidor(80);
+
+// ---------------- Configurações salvas ----------------
+void carregarConfig() {
+  memConfig.begin("config", false);
+  tempoGarrafaoMs   = memConfig.getULong("tempo", tempoGarrafaoMs);
+  valorPix          = memConfig.getFloat("pix", valorPix);
+  modoProporcional  = memConfig.getBool("prop", modoProporcional);
+  esperaFimMoedasMs = memConfig.getULong("espera", esperaFimMoedasMs);
+  lampadaAuto        = memConfig.getBool("lauto", lampadaAuto);
+  lampadaHoraLiga    = memConfig.getInt("llm", lampadaHoraLiga);
+  lampadaHoraDesliga = memConfig.getInt("dlm", lampadaHoraDesliga);
+  lampadaHoraSensor  = memConfig.getInt("slm", lampadaHoraSensor);
+  sensorMinutos      = memConfig.getInt("smin", sensorMinutos);
+}
+
+void salvarConfig() {
+  memConfig.putULong("tempo", tempoGarrafaoMs);
+  memConfig.putFloat("pix", valorPix);
+  memConfig.putBool("prop", modoProporcional);
+  memConfig.putULong("espera", esperaFimMoedasMs);
+  memConfig.putBool("lauto", lampadaAuto);
+  memConfig.putInt("llm", lampadaHoraLiga);
+  memConfig.putInt("dlm", lampadaHoraDesliga);
+  memConfig.putInt("slm", lampadaHoraSensor);
+  memConfig.putInt("smin", sensorMinutos);
+}
+
+String valorPixTexto() {
+  char b[12];
+  snprintf(b, sizeof(b), "%.2f", valorPix);
+  return String(b);
+}
+
+// ---------------- Vigia (watchdog) ----------------
+volatile unsigned long batimentoPix = 0, batimentoBlynk = 0, batimentoRelatorio = 0;
+volatile bool atualizandoFirmware = false;
+String motivoReinicio = "";          // enviado ao Blynk depois que reinicia
+volatile bool avisarReinicio = false;
+
+void reiniciarPor(const char* motivo) {
+  Serial.printf("REINICIANDO: %s\n", motivo);
+  Preferences m; m.begin("vigia", false); m.putString("motivo", motivo); m.end();
+  delay(200);
+  ESP.restart();
+}
+
+String textoMotivoBoot() {
+  Preferences m; m.begin("vigia", false);
+  String salvo = m.getString("motivo", "");
+  m.putString("motivo", "");
+  m.end();
+  if (salvo.length()) return salvo;
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "voltou a energia";
+    case ESP_RST_BROWNOUT: return "queda de tensao na fonte";
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_INT_WDT:
+    case ESP_RST_WDT:      return "travou e o watchdog reiniciou";
+    case ESP_RST_PANIC:    return "erro no programa (reinicio automatico)";
+    case ESP_RST_SW:       return "reinicio pelo programa";
+    default:               return "motivo desconhecido";
+  }
+}
+
+void iniciarWatchdog() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t cfg = { .timeout_ms = (uint32_t)WDT_SEGUNDOS * 1000, .idle_core_mask = 0, .trigger_panic = true };
+  if (esp_task_wdt_init(&cfg) == ESP_ERR_INVALID_STATE) esp_task_wdt_reconfigure(&cfg);
+#else
+  esp_task_wdt_init(WDT_SEGUNDOS, true);
+#endif
+  esp_task_wdt_add(NULL);   // vigia o loop principal (moedas, relé, tempo da água)
+}
+
+void vigiar() {
+  esp_task_wdt_reset();
+  static unsigned long ultimaVez = 0, wifiCaiuEm = 0;
+  if (millis() - ultimaVez < 10000) return;
+  ultimaVez = millis();
+  if (liberando || atualizandoFirmware || credito > 0) return;   // nunca no meio de uma venda
+
+  bool wifiOk = WiFi.status() == WL_CONNECTED;
+  if (!wifiOk) {
+    if (wifiCaiuEm == 0) wifiCaiuEm = millis();
+    if (millis() - wifiCaiuEm > WIFI_FORA_REINICIA_MS) reiniciarPor("Wi-Fi ficou 10 min fora");
+    return;                                  // sem Wi-Fi, as tarefas de internet esperam: normal
+  }
+  wifiCaiuEm = 0;
+  unsigned long agora = millis();
+  if (agora - batimentoPix > TAREFA_TRAVADA_MS)       reiniciarPor("tarefa do Pix travou");
+  if (agora - batimentoBlynk > TAREFA_TRAVADA_MS)     reiniciarPor("tarefa do Blynk travou");
+  if (agora - batimentoRelatorio > TAREFA_TRAVADA_MS) reiniciarPor("tarefa dos relatorios travou");
+
+  if (REINICIO_DIARIO_HORA >= 0 && millis() > 3600000UL) {   // ligada há mais de 1 h
+    struct tm t;
+    if (getLocalTime(&t, 10) && t.tm_hour == REINICIO_DIARIO_HORA && t.tm_min < 5)
+      reiniciarPor("reinicio preventivo diario");
+  }
+}
+
+// ---------------- Relé ----------------
+void releLigar()    { digitalWrite(PINO_RELE, RELE_ATIVO_EM_LOW ? LOW : HIGH); }
+void releDesligar() { digitalWrite(PINO_RELE, RELE_ATIVO_EM_LOW ? HIGH : LOW); }
+
+void adicionarTempo(unsigned long ms) {
+  if (!liberando) {
+    liberando = true;
+    inicioLiberacao = millis();
+    duracaoLiberacao = ms;
+    releLigar();
+  } else {
+    duracaoLiberacao += ms;
+  }
+  Serial.printf("Liberando agua: +%lu ms (total %lu ms)\n", ms, duracaoLiberacao);
+}
+
+void registrarVenda(char tipo, uint32_t centavos, unsigned long ms) {
+  Venda v;
+  v.tipo = tipo;
+  v.centavos = centavos;
+  v.segundos = (ms + 500) / 1000;
+  time_t agora = time(nullptr);
+  v.quando = agora > 1700000000 ? (uint32_t)agora : 0;
+  if (xQueueSend(filaVendas, &v, 0) != pdTRUE) Serial.println("Fila de vendas cheia!");
+  filaGravar(v);
+  contarDia(tipo, centavos);
+  // monta o aviso: "Agua saiu: Moedas R$ 1,50" (o Blynk já mostra a hora)
+  char txt[64];
+  if (tipo == 'A') snprintf(txt, sizeof(txt), "Agua liberada pelo app (%lu s)", (unsigned long)v.segundos);
+  else if (tipo == 'L') snprintf(txt, sizeof(txt), "Agua manual pelo botao (%lu s)", (unsigned long)v.segundos);
+  else snprintf(txt, sizeof(txt), "Agua saiu: %s R$ %lu,%02lu", tipo == 'P' ? "Pix" : "Moedas",
+                (unsigned long)(centavos / 100), (unsigned long)(centavos % 100));
+  portENTER_CRITICAL(&muxAviso);
+  strncpy(textoAvisoVenda, txt, sizeof(textoAvisoVenda) - 1);
+  avisoVenda = true;
+  portEXIT_CRITICAL(&muxAviso);
+  logar(String("Venda: ") + txt);
+}
+
+// Registra o fim de uma liberação manual (pelo botão), com o tempo real de água
+void encerrarManual() {
+  if (!liberandoManual) return;
+  liberandoManual = false;
+  registrarVenda('L', 0, millis() - inicioManual);
+}
+
+// ---- Foto do DVR (autenticação digest, como o Hikvision usa) ----
+static String md5Hex(const String& txt) {
+  unsigned char r[16];
+  mbedtls_md5((const unsigned char*)txt.c_str(), txt.length(), r);
+  String out; char b[3];
+  for (int i = 0; i < 16; i++) { sprintf(b, "%02x", r[i]); out += b; }
+  return out;
+}
+// Pega o valor de key="..." (ou key=valor) de um cabeçalho WWW-Authenticate
+static String paramDigest(const String& h, const String& key) {
+  int i = h.indexOf(key + "=");
+  if (i < 0) return "";
+  i += key.length() + 1;
+  if (h.charAt(i) == '"') { i++; int j = h.indexOf('"', i); return j < 0 ? "" : h.substring(i, j); }
+  int j = h.indexOf(',', i);
+  return j < 0 ? h.substring(i) : h.substring(i, j);
+}
+
+// Pede uma foto ao DVR e devolve em base64; "" se falhar.
+// Tenta a imagem pequena (canal x02) e, se falhar, a principal (canal x01).
+String fotoErro = "nenhuma venda ainda";   // aparece na página mxagua.local
+static String fotoDoCanal(const String& sufixo) {
+  String uri = String("/ISAPI/Streaming/channels/") + String(DVR_CANAL) + sufixo + "/picture";
+  String url = String("http://") + DVR_IP + uri;
+  WiFiClient c; HTTPClient h; h.setTimeout(8000);
+  const char* hdrs[] = {"WWW-Authenticate"};
+  h.collectHeaders(hdrs, 1);
+  if (!h.begin(c, url)) { fotoErro = "nao conectou no DVR"; return ""; }
+  int cod = h.GET();
+  if (cod == 401) {
+    String wa = h.header("WWW-Authenticate");
+    h.end();
+    String realm = paramDigest(wa, "realm"), nonce = paramDigest(wa, "nonce");
+    String qop = paramDigest(wa, "qop"), opaque = paramDigest(wa, "opaque");
+    if (qop.indexOf("auth") >= 0) qop = "auth"; else qop = "";
+    String cnonce = String((unsigned long)esp_random(), HEX);
+    String nc = "00000001";
+    String ha1 = md5Hex(String(DVR_USUARIO) + ":" + realm + ":" + DVR_SENHA);
+    String ha2 = md5Hex(String("GET:") + uri);
+    String resp = qop.length()
+      ? md5Hex(ha1 + ":" + nonce + ":" + nc + ":" + cnonce + ":auth:" + ha2)
+      : md5Hex(ha1 + ":" + nonce + ":" + ha2);
+    String autz = String("Digest username=\"") + DVR_USUARIO + "\", realm=\"" + realm +
+                  "\", nonce=\"" + nonce + "\", uri=\"" + uri + "\", algorithm=MD5, response=\"" + resp + "\"";
+    if (opaque.length()) autz += ", opaque=\"" + opaque + "\"";
+    if (qop.length()) autz += ", qop=auth, nc=" + nc + ", cnonce=\"" + cnonce + "\"";
+    h.begin(c, url);
+    h.addHeader("Authorization", autz);
+    cod = h.GET();
+  }
+  if (cod != 200) {
+    fotoErro = "DVR respondeu " + String(cod) + " no canal " + String(DVR_CANAL) + sufixo + (cod == 401 ? " (usuario/senha)" : (cod < 0 ? " (sem rede ate o DVR)" : ""));
+    Serial.println("Foto: " + fotoErro); h.end(); return "";
+  }
+  const int MAXF = 60000;
+  int len = h.getSize();                     // -1 quando o DVR nao informa o tamanho
+  if (len > MAXF) { fotoErro = "foto grande demais (" + String(len) + " bytes)"; h.end(); return ""; }
+  int cap = len > 0 ? len : MAXF;
+  uint8_t* buf = (uint8_t*)malloc(cap);
+  if (!buf) { fotoErro = "sem memoria para a foto"; h.end(); return ""; }
+  WiFiClient* st = h.getStreamPtr(); int lidos = 0; unsigned long t0 = millis();
+  while (lidos < cap && millis() - t0 < 8000) {
+    int n = st->read(buf + lidos, cap - lidos);
+    if (n > 0) { lidos += n; t0 = millis(); }
+    else if (len < 0 && !st->connected() && !st->available()) break;
+    else delay(5);
+  }
+  h.end();
+  bool ok = len > 0 ? (lidos == len) : (lidos > 1000 && lidos < cap);
+  String b64 = ok ? base64::encode(buf, lidos) : "";
+  free(buf);
+  fotoErro = ok ? "ok, " + String(lidos) + " bytes (canal " + String(DVR_CANAL) + sufixo + ")" : "foto incompleta (" + String(lidos) + " bytes)";
+  Serial.println("Foto: " + fotoErro);
+  return b64;
+}
+String fotoCamera() {
+  if (!strlen(DVR_USUARIO)) { fotoErro = "DVR desligado no codigo"; return ""; }
+  String f = fotoDoCanal("02");
+  if (!f.length()) f = fotoDoCanal("01");
+  return f;
+}
+
+// Envia as vendas para a planilha; se falhar, tenta de novo sem perder nada
+void tarefaRelatorio(void*) {
+  Venda v;
+  for (;;) {
+    batimentoRelatorio = millis();
+    if (campainhaAlexa && WiFi.status() == WL_CONNECTED) {
+      campainhaAlexa = false;
+      if (strlen(URL_ALEXA) > 0) {
+        WiFiClientSecure c; c.setInsecure();
+        HTTPClient h; h.setTimeout(10000);
+        h.begin(c, URL_ALEXA);
+        int cod = h.GET();
+        h.end();
+        Serial.printf("Campainha na Alexa: %d\n", cod);
+      }
+    }
+    if (xQueuePeek(filaVendas, &v, pdMS_TO_TICKS(300)) != pdTRUE) continue;
+    if (WiFi.status() != WL_CONNECTED) { vTaskDelay(pdMS_TO_TICKS(5000)); continue; }
+
+    String foto = fotoCamera();
+    WiFiClientSecure cliente; cliente.setInsecure();
+    HTTPClient http; http.setTimeout(20000);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    http.begin(cliente, URL_RELATORIO);
+    http.addHeader("Content-Type", "application/json");
+
+    JsonDocument d;
+    d["chave"]    = CHAVE_RELATORIO;
+    d["tipo"]     = v.tipo == 'M' ? "moeda" : (v.tipo == 'P' ? "pix" : (v.tipo == 'L' ? "manual" : "app"));
+    d["valor"]    = v.centavos / 100.0;
+    d["segundos"] = v.segundos;
+    d["quando"]   = v.quando;
+    String corpo; serializeJson(d, corpo);
+    if (foto.length()) {                       // junta a foto sem duplicar na memória do JSON
+      corpo.remove(corpo.length() - 1);
+      corpo.reserve(corpo.length() + foto.length() + 12);
+      corpo += ",\"foto\":\""; corpo += foto; corpo += "\"}";
+    }
+    foto = "";
+
+    int codigo = http.POST(corpo);
+    http.end();
+    // O Google responde 302 depois de gravar: também conta como sucesso
+    if (codigo == 200 || codigo == 302) {
+      xQueueReceive(filaVendas, &v, 0);
+      filaApagar();
+      Serial.println("Venda enviada ao painel.");
+    } else {
+      Serial.printf("Falha ao enviar venda (%d), tento de novo.\n", codigo);
+      vTaskDelay(pdMS_TO_TICKS(15000));
+    }
+  }
+}
+
+// ---------------- Lâmpada do poste ----------------
+bool lampadaLigada = false;
+int  lampadaUltimoAuto = -1;          // último estado pedido pelo horário
+volatile int  lampadaPedido = -1;     // -1 nada, 0 desligar, 1 ligar (vem do app/página)
+volatile bool lampadaMudou  = false;  // avisa o Blynk para atualizar o botão
+
+void lampadaSet(bool ligar) {
+  lampadaLigada = ligar;
+  digitalWrite(PINO_LAMPADA, (ligar != RELE_ATIVO_EM_LOW) ? HIGH : LOW);
+  lampadaMudou = true;
+  Serial.println(ligar ? "Lampada LIGADA" : "Lampada DESLIGADA");
+  logar(ligar ? "Lampada ligada" : "Lampada desligada");
+}
+
+// Lê "HH:MM" do formulário; devolve minutos do dia ou -2 se inválido
+int parseHM(String s) {
+  int c = s.indexOf(':');
+  if (c < 1) return -2;
+  int h = s.substring(0, c).toInt(), m = s.substring(c + 1).toInt();
+  if (h < 0 || h > 23 || m < 0 || m > 59) return -2;
+  return h * 60 + m;
+}
+
+// Minutos do dia para texto "HH:MM"
+String hm(int min) {
+  char b[6];
+  snprintf(b, sizeof b, "%02d:%02d", min / 60, min % 60);
+  return String(b);
+}
+
+// h está dentro do intervalo [de, ate)? (funciona passando da meia-noite)
+bool dentro(int h, int de, int ate) {
+  if (de == ate) return false;
+  if (de < ate) return h >= de && h < ate;
+  return h >= de || h < ate;
+}
+
+// Fase da noite pelo horário: -1 sem relógio, 0 dia (apagada),
+// 1 acesa direto, 2 só com sensor de presença
+int faseLampada() {
+  struct tm t;
+  if (!getLocalTime(&t, 10)) return -1;
+  int h = t.tm_hour * 60 + t.tm_min;
+  if (!dentro(h, lampadaHoraLiga, lampadaHoraDesliga)) return 0;
+  bool usaSensor = lampadaHoraSensor >= 0 && lampadaHoraSensor <= 1439 &&
+                   dentro(lampadaHoraSensor, lampadaHoraLiga, lampadaHoraDesliga);
+  if (usaSensor && dentro(h, lampadaHoraSensor, lampadaHoraDesliga)) return 2;
+  return 1;
+}
+
+bool          acesaPeloSensor = false;
+unsigned long ultimoMovimento = 0;
+
+void cuidarLampada() {
+  if (lampadaPedido >= 0) { lampadaSet(lampadaPedido == 1); lampadaPedido = -1; acesaPeloSensor = false; }
+
+  int fase = lampadaAuto ? faseLampada() : -1;
+
+  // Sensor de presença (checa sempre, é rápido)
+  if (fase == 2 && digitalRead(PINO_SENSOR) == LOW) {   // sensor NPN: sinal baixo = alguém na frente
+    ultimoMovimento = millis();
+    if (!lampadaLigada) { lampadaSet(true); acesaPeloSensor = true; Serial.println("Presenca detectada"); }
+  }
+  if (acesaPeloSensor && lampadaLigada &&
+      millis() - ultimoMovimento > (unsigned long)sensorMinutos * 60000UL) {
+    lampadaSet(false);
+    acesaPeloSensor = false;
+  }
+
+  // Mudanças de horário (só age quando a fase MUDA; comando manual vale até a próxima)
+  static unsigned long ultimaChecagem = 0;
+  if (millis() - ultimaChecagem < 5000) return;
+  ultimaChecagem = millis();
+  if (!lampadaAuto) { lampadaUltimoAuto = -1; return; }
+  if (fase >= 0 && fase != lampadaUltimoAuto) {
+    lampadaUltimoAuto = fase;
+    acesaPeloSensor = false;
+    if (fase == 1 && !lampadaLigada) lampadaSet(true);
+    if ((fase == 0 || fase == 2) && lampadaLigada) lampadaSet(false);
+  }
+}
+
+// ---------------- Moedeiro ----------------
+void IRAM_ATTR isrMoeda() {
+  unsigned long agora = millis();
+  portENTER_CRITICAL_ISR(&mux);
+  static unsigned long quedaMs = 0; bool baixo = gpio_ll_get_level(&GPIO, (gpio_num_t)PINO_MOEDA) == 0; unsigned long larg = (!baixo && quedaMs) ? agora - quedaMs : 0; quedaMs = baixo ? agora : 0; if (!baixo && larg >= 8 && agora > 3000 && agora - ultimoPulsoMs > FILTRO_PULSO_MS) {
+    pulsosMoeda++;
+    ultimoPulsoMs = agora;
+  }
+  portEXIT_CRITICAL_ISR(&mux);
+}
+
+// ---------------- Mercado Pago ----------------
+String gerarChave() {
+  char buf[40];
+  snprintf(buf, sizeof(buf), "mxagua-%08lx-%08lx", (unsigned long)esp_random(), millis());
+  return String(buf);
+}
+
+volatile int pixUltimoCodigo = 0;
+char pixUltimaResposta[220] = "";   // começo da resposta de erro do Mercado Pago (aparece na página)
+
+bool usarValidade24h = true;   // se o Mercado Pago recusar, desliga sozinho e segue com o padrão
+
+String criarOrder() {
+  String valor = valorPixTexto();
+  WiFiClientSecure cliente; cliente.setInsecure();
+  HTTPClient http; http.setTimeout(10000);
+  http.begin(cliente, "https://api.mercadopago.com/v1/orders");
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", String("Bearer ") + MP_ACCESS_TOKEN);
+  http.addHeader("X-Idempotency-Key", gerarChave());
+
+  JsonDocument doc;
+  doc["type"] = "qr";
+  doc["total_amount"] = valor;
+  doc["description"] = "Agua mineral - garrafao";
+  doc["external_reference"] = gerarChave();
+  doc["config"]["qr"]["external_pos_id"] = MP_EXTERNAL_POS_ID;
+  doc["config"]["qr"]["mode"] = "static";
+  if (usarValidade24h) doc["expiration_time"] = "PT24H";   // pedido vale 24 h (o padrão era só 15 min)
+  doc["transactions"]["payments"][0]["amount"] = valor;
+  JsonObject item = doc["items"].add<JsonObject>();
+  item["title"] = "Agua garrafao";
+  item["unit_price"] = valor;
+  item["quantity"] = 1;
+  item["unit_measure"] = "unit";
+
+  String corpo; serializeJson(doc, corpo);
+  int codigo = http.POST(corpo);
+  String resposta = http.getString();
+  http.end();
+
+  if (codigo == 200 || codigo == 201) {
+    pixUltimoCodigo = codigo;
+    JsonDocument r;
+    if (deserializeJson(r, resposta) == DeserializationError::Ok) {
+      String id = r["id"] | "";
+      Serial.println("Pedido Pix aberto: " + id + " (R$ " + valor + ")");
+      return id;
+    }
+  }
+  Serial.printf("Erro ao criar pedido (%d): %s\n", codigo, resposta.c_str());
+  if (codigo == 400 && usarValidade24h) {
+    // Mercado Pago recusou a validade de 24 h: tenta de novo na hora, sem ela (como a V6)
+    usarValidade24h = false;
+    Serial.println("Validade de 24 h recusada, usando o padrao do Mercado Pago.");
+    return criarOrder();
+  }
+  pixUltimoCodigo = codigo;   // aparece na página, no cartão Sistema
+  snprintf(pixUltimaResposta, sizeof pixUltimaResposta, "%s", resposta.c_str());
+  return "";
+}
+
+String consultarOrder(const String& id) {
+  WiFiClientSecure cliente; cliente.setInsecure();
+  HTTPClient http; http.setTimeout(10000);
+  http.begin(cliente, "https://api.mercadopago.com/v1/orders/" + id);
+  http.addHeader("Authorization", String("Bearer ") + MP_ACCESS_TOKEN);
+  int codigo = http.GET();
+  String resposta = http.getString();
+  http.end();
+  if (codigo == 200) {
+    JsonDocument r;
+    if (deserializeJson(r, resposta) == DeserializationError::Ok) return String(r["status"] | "");
+  }
+  if (codigo == 404) return "expired";
+  return "";
+}
+
+bool cancelarOrder(const String& id) {
+  WiFiClientSecure cliente; cliente.setInsecure();
+  HTTPClient http; http.setTimeout(10000);
+  http.begin(cliente, "https://api.mercadopago.com/v1/orders/" + id + "/cancel");
+  http.addHeader("Authorization", String("Bearer ") + MP_ACCESS_TOKEN);
+  http.addHeader("X-Idempotency-Key", gerarChave());
+  int codigo = http.POST("");
+  http.end();
+  return codigo == 200 || codigo == 201;
+}
+
+// Núcleo 0: internet lenta nunca atrasa o desligamento da água
+void tarefaPix(void*) {
+  memPix.begin("mxagua", false);
+  // A cada ligada, abre um pedido Pix novo. O pedido antigo guardado na memória
+  // podia ficar travado e o QR abria sem valor.
+  String orderId = "";
+  memPix.putString("order", "");
+
+  for (;;) {
+    batimentoPix = millis();
+    if (WiFi.status() != WL_CONNECTED) {
+      WiFi.reconnect();
+      vTaskDelay(pdMS_TO_TICKS(5000));
+      continue;
+    }
+
+    static unsigned long pedidoAbertoEm = 0;
+    if (orderId == "") {
+      renovarPedido = false;
+      orderId = criarOrder();
+      pedidoAbertoEm = millis();
+      memPix.putString("order", orderId);
+      if (orderId == "") { vTaskDelay(pdMS_TO_TICKS(10000)); continue; }
+    }
+
+    String status = consultarOrder(orderId);
+    if (status == "processed") {
+      Serial.println("PIX PAGO!");
+      portENTER_CRITICAL(&mux); pixPagos++; portEXIT_CRITICAL(&mux);
+      orderId = ""; memPix.putString("order", "");
+    } else if (status != "" && status != "created" && status != "at_terminal" && status != "action_required") {
+      // expirou, foi cancelado ou qualquer outro fim: abre outro na hora, o QR nunca fica vazio
+      Serial.println("Pedido Pix terminou (" + status + "), abrindo outro.");
+      orderId = ""; memPix.putString("order", "");
+    } else if (status == "created" && millis() - pedidoAbertoEm > RENOVAR_PEDIDO_MS) {
+      // ninguem pagou em 3 min (ou alguem escaneou e desistiu e o QR ficou em zero): troca o pedido
+      Serial.println("Renovando pedido Pix.");
+      if (cancelarOrder(orderId)) { orderId = ""; memPix.putString("order", ""); }
+      else pedidoAbertoEm = millis() - RENOVAR_PEDIDO_MS + 30000;   // nao cancelou: tenta de novo em 30 s
+    } else if (status == "created" && renovarPedido) {
+      // valor do Pix mudou na página: cancela o pedido antigo e abre outro com o novo valor
+      if (cancelarOrder(orderId)) { orderId = ""; memPix.putString("order", ""); }
+    }
+    vTaskDelay(pdMS_TO_TICKS(INTERVALO_CONSULTA_MS));
+  }
+}
+
+// ---------------- Blynk (acesso de qualquer lugar) ----------------
+// Pinos virtuais:
+//  V0 = botão Liberar garrafão     V4 = botão Parar água
+//  V1 = tempo do garrafão (s)      V2 = valor do Pix (R$)
+//  V3 = chave modo proporcional    V5 = texto de status
+//  V6 = total em moedas (R$)       V7 = total de Pix
+//  V8 = lâmpada liga/desliga       V9 = lâmpada automática
+//  V10 = hora de acender (0-23)    V11 = hora de apagar (0-23)
+//  V12 = hora do sensor (-1 a 23)  V13 = minutos acesa pelo sensor
+
+BLYNK_CONNECTED() {
+  Blynk.virtualWrite(V1, tempoGarrafaoMs / 1000.0);
+  Blynk.virtualWrite(V2, valorPix);
+  Blynk.virtualWrite(V3, modoProporcional ? 1 : 0);
+  Blynk.virtualWrite(V8, lampadaLigada ? 1 : 0);
+  Blynk.virtualWrite(V9, lampadaAuto ? 1 : 0);
+  Blynk.virtualWrite(V10, lampadaHoraLiga);
+  Blynk.virtualWrite(V11, lampadaHoraDesliga);
+  Blynk.virtualWrite(V12, lampadaHoraSensor);
+  Blynk.virtualWrite(V13, sensorMinutos);
+}
+
+BLYNK_WRITE(V0) {                 // Liberar garrafão
+  if (param.asInt() == 1) {
+    portENTER_CRITICAL(&mux); liberarRemoto++; portEXIT_CRITICAL(&mux);
+  }
+}
+
+BLYNK_WRITE(V4) {                 // Parar água
+  if (param.asInt() == 1) pararRemoto = true;
+}
+
+BLYNK_WRITE(V1) {
+  float t = param.asFloat();
+  if (t >= 1 && t <= 600) { tempoGarrafaoMs = (unsigned long)(t * 1000); salvarRemoto = true; }
+}
+
+BLYNK_WRITE(V2) {
+  float p = param.asFloat();
+  if (p >= 0.01 && p <= 100 && fabs(p - valorPix) > 0.001) {
+    valorPix = p; renovarPedido = true; salvarRemoto = true;
+  }
+}
+
+BLYNK_WRITE(V3) {
+  modoProporcional = param.asInt() == 1;
+  salvarRemoto = true;
+}
+
+BLYNK_WRITE(V8)  { lampadaPedido = param.asInt() == 1 ? 1 : 0; }
+BLYNK_WRITE(V9)  { lampadaAuto = param.asInt() == 1; lampadaUltimoAuto = -1; salvarRemoto = true; }
+BLYNK_WRITE(V10) { int h = param.asInt(); if (h >= 0 && h <= 1439) { lampadaHoraLiga = h; lampadaUltimoAuto = -1; salvarRemoto = true; } }
+BLYNK_WRITE(V11) { int h = param.asInt(); if (h >= 0 && h <= 1439) { lampadaHoraDesliga = h; lampadaUltimoAuto = -1; salvarRemoto = true; } }
+
+BLYNK_WRITE(V12) { int h = param.asInt(); if (h >= -1 && h <= 1439) { lampadaHoraSensor = h; lampadaUltimoAuto = -1; salvarRemoto = true; } }
+BLYNK_WRITE(V13) { int m = param.asInt(); if (m >= 1 && m <= 60) { sensorMinutos = m; salvarRemoto = true; } } extern int modoBip; volatile int pedidoBip = -1; BLYNK_WRITE(V14) { int b = param.asInt(); if (b >= 0 && b <= 4 && b != modoBip) pedidoBip = b; }
+
+void tarefaBlynk(void*) {
+  Blynk.config(BLYNK_AUTH_TOKEN);
+  unsigned long ultimoStatus = 0;
+  unsigned long semInternetDesde = 0;
+  bool jaConectou = false;
+  for (;;) {
+    batimentoBlynk = millis();
+    if (!Blynk.connected() && semInternetDesde == 0) semInternetDesde = millis();
+    if (WiFi.status() == WL_CONNECTED) {
+      if (!Blynk.connected()) Blynk.connect(3000);
+      Blynk.run();
+      if (Blynk.connected()) {
+        if (avisarReinicio) {
+          avisarReinicio = false;
+          Blynk.logEvent("reiniciou", String("MX Agua reiniciou: " + motivoReinicio).c_str());
+        } else if (jaConectou && semInternetDesde && millis() - semInternetDesde > 60000) {
+          unsigned long min = (millis() - semInternetDesde) / 60000;
+          Blynk.logEvent("internet_voltou", String("MX Agua voltou a internet depois de " + String(min) + " min fora").c_str());
+        }
+        semInternetDesde = 0;
+        jaConectou = true;
+      }
+      if (campainhaCelular && Blynk.connected()) {
+        campainhaCelular = false;
+        Blynk.logEvent("campainha", "Cliente chamando na maquina de agua!");
+      }
+      if (avisoVenda && Blynk.connected()) {
+        char txt[64];
+        portENTER_CRITICAL(&muxAviso);
+        strncpy(txt, textoAvisoVenda, sizeof(txt)); txt[sizeof(txt) - 1] = 0;
+        avisoVenda = false;
+        portEXIT_CRITICAL(&muxAviso);
+        Blynk.logEvent("venda", txt);
+      }
+      // Economia de mensagens do Blynk (limite 100.000/mes): so envia o que mudou.
+      // Agua saindo: status a cada 5 s (a tela conta os segundos sozinha). Parada: so quando muda.
+      static bool ultLiberando = false;
+      static String ultS = "";
+      static float ultMoedas = -1; static long ultPix = -1; static int ultBip = -1;
+      static bool estavaConectado = false; static unsigned long ultCheck = 0;
+      if (Blynk.connected() && !estavaConectado) { ultS = ""; ultMoedas = -1; ultPix = -1; ultBip = -1; } // reconectou: manda tudo de novo
+      estavaConectado = Blynk.connected();
+      if (Blynk.connected() && (liberando != ultLiberando || millis() - ultCheck > 1000)) {
+        ultCheck = millis();
+        String s;
+        if (liberando) {
+          long resta = (long)duracaoLiberacao - (long)(millis() - inicioLiberacao);
+          s = "Liberando agua - faltam " + String(resta > 0 ? resta / 1000 : 0) + " s";
+        } else {
+          s = "Parada";
+        }
+        if (credito > 0) s += " | credito R$ " + String(credito * 0.25, 2);
+        if (!liberando) s += pixUltimoCodigo == 0 ? String(" | Pix: aguardando")
+                           : (pixUltimoCodigo == 200 || pixUltimoCodigo == 201) ? String(" | Pix: OK")
+                           : String(" | Pix: ERRO ") + String(pixUltimoCodigo);
+        bool mudouEstado = (liberando != ultLiberando) || (!liberando && s != ultS);
+        if (mudouEstado || (liberando && millis() - ultimoStatus > 5000)) {
+          ultimoStatus = millis(); ultLiberando = liberando; ultS = s;
+          Blynk.virtualWrite(V5, s);
+        }
+        float m = totalMoedasPulsos * 0.25;
+        if (m != ultMoedas) { ultMoedas = m; Blynk.virtualWrite(V6, m); }
+        if ((long)totalPix != ultPix) { ultPix = totalPix; Blynk.virtualWrite(V7, totalPix); }
+        if (modoBip != ultBip) { ultBip = modoBip; Blynk.virtualWrite(V14, modoBip); }
+      }
+      // Aviso de Wi-Fi fraco: abaixo de -85 dBm por 2 min, no máximo 1 aviso por hora
+      static unsigned long wifiFracoDesde = 0, ultimoAvisoWifi = 0;
+      if (WiFi.RSSI() < -85) {
+        if (wifiFracoDesde == 0) wifiFracoDesde = millis();
+        if (millis() - wifiFracoDesde > 120000 && Blynk.connected() &&
+            (ultimoAvisoWifi == 0 || millis() - ultimoAvisoWifi > 3600000UL)) {
+          ultimoAvisoWifi = millis();
+          Blynk.logEvent("wifi_fraco", String("Sinal Wi-Fi da MX Agua fraco: " + String(WiFi.RSSI()) + " dBm").c_str());
+        }
+      } else {
+        wifiFracoDesde = 0;
+      }
+      if (lampadaMudou && Blynk.connected()) {
+        lampadaMudou = false;
+        Blynk.virtualWrite(V8, lampadaLigada ? 1 : 0);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
+// ---------------- Página de configuração ----------------
+bool autenticar() {
+  if (!servidor.authenticate("admin", SENHA_PAGINA)) {
+    servidor.requestAuthentication();
+    return false;
+  }
+  return true;
+}
+
+void paginaInicial() {
+  if (!autenticar()) return;
+  String h = F("<!doctype html><html><head><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>MX Agua</title><style>"
+    "body{font-family:sans-serif;max-width:420px;margin:auto;padding:16px;background:#f2f6fa}"
+    "h1{color:#0a5d9c}label{display:block;margin-top:14px;font-weight:bold}"
+    "input{width:100%;padding:10px;font-size:18px;box-sizing:border-box}"
+    "button{width:100%;padding:14px;font-size:18px;margin-top:16px;border:0;border-radius:8px;background:#0a5d9c;color:#fff}"
+    ".teste{background:#1e8a3a}.card{background:#fff;padding:12px;border-radius:8px;margin-top:12px}"
+    "</style></head><body><h1>MX Água</h1>");
+
+  h += "<div class='card'>Status: <b>" + String(liberando ? "Liberando água" : "Parada") + "</b><br>";
+  h += "Crédito de moedas agora: R$ " + String(credito * 0.25, 2) + "<br>";
+  h += "Desde que ligou: R$ " + String(totalMoedasPulsos * 0.25, 2) + " em moedas, " + String(totalPix) + " Pix<br>";
+  h += "Wi-Fi: " + String(WiFi.RSSI()) + " dBm</div>";
+
+  // Diagnóstico: o que a placa realmente enxerga nos pinos (ALTO ou BAIXO, não volts)
+  unsigned long ultimoPulso = ultimoPulsoMs;
+  h += "<div class='card'><b>Diagnóstico</b><br>";
+  h += "Pulsos de moeda (total): " + String(totalMoedasPulsos) + "<br>";
+  h += "Último pulso de moeda: " + String(ultimoPulso ? String((millis() - ultimoPulso) / 1000) + " s atrás" : String("nenhum")) + "<br>";
+  h += "Moeda (pino " + String(PINO_MOEDA) + "): " + String(digitalRead(PINO_MOEDA) ? "ALTO (3,3 V)" : "BAIXO (0 V)") + "<br>";
+  h += "Botão manual (pino " + String(PINO_BOTAO) + "): " + String(digitalRead(PINO_BOTAO) ? "solto (ALTO)" : "apertado (BAIXO)") + "<br>";
+  h += "Sensor de presença (pino " + String(PINO_SENSOR) + "): " + String(digitalRead(PINO_SENSOR) ? "ALTO (sem movimento)" : "BAIXO (movimento)") + "<br>";
+  h += "Campainha (pino " + String(PINO_CAMPAINHA) + "): " + String(digitalRead(PINO_CAMPAINHA) ? "solta (ALTO)" : "apertada (BAIXO)") + "</div>";
+
+  h += "<div class='card'>Hoje: moedas R$ " + String(moedasHojeC / 100.0, 2) + " | Pix R$ " + String(pixHojeC / 100.0, 2) + "</div>";
+
+  // Sistema: tempo ligada, memória, temperatura, tarefas, fila de vendas e último aviso
+  unsigned long seg = millis() / 1000;
+  char tempoLigada[40];
+  snprintf(tempoLigada, sizeof tempoLigada, "%lud %02luh %02lum %02lus", seg / 86400, (seg % 86400) / 3600, (seg % 3600) / 60, seg % 60);
+  unsigned long agora = millis();
+  h += "<div class='card'><b>Sistema</b><br>";
+  h += "Ligada há: " + String(tempoLigada) + "<br>";
+  h += "Pix: último pedido criado no Mercado Pago = " + String(pixUltimoCodigo == 0 ? String("nenhuma tentativa ainda") : (pixUltimoCodigo == 200 || pixUltimoCodigo == 201 ? String("OK") : String("ERRO HTTP ") + String(pixUltimoCodigo))) + "<br>";
+  if (pixUltimoCodigo != 200 && pixUltimoCodigo != 201 && pixUltimaResposta[0]) { String m = pixUltimaResposta; m.replace("<", "&lt;"); h += "Resposta do Mercado Pago: <small>" + m + "</small><br>"; }
+  h += "Motivo do último reinício: " + motivoReinicio + "<br>";
+  h += "Memória livre: " + String(ESP.getFreeHeap() / 1024) + " KB de " + String(ESP.getHeapSize() / 1024) + " KB (mínimo já usado: " + String(ESP.getMinFreeHeap() / 1024) + " KB)<br>";
+  h += "Chip: " + String(ESP.getChipModel()) + ", " + String(ESP.getCpuFreqMHz()) + " MHz<br>";
+  h += "Temperatura do chip: " + String(temperatureRead(), 1) + " °C<br>";
+  h += "Versão do programa: " + String(FIRMWARE_VERSAO) + "<br>";
+  h += "Tensão no pino " + String(PINO_SENSOR) + " (leitura aproximada, satura acima de ~3100 mV): " + String(analogReadMilliVolts(PINO_SENSOR)) + " mV<br>";
+  h += "Tensão de 5 V e 3,3 V da fonte: só com multímetro<br>";
+  h += "IP: " + WiFi.localIP().toString() + "<br>";
+  h += "Blynk (app): " + String(Blynk.connected() ? "conectado" : "desconectado") + "<br>";
+  h += "Tarefa do Pix: última atividade há " + String((agora - batimentoPix) / 1000) + " s<br>";
+  h += "Tarefa do Blynk: última atividade há " + String((agora - batimentoBlynk) / 1000) + " s<br>";
+  h += "Tarefa da planilha: última atividade há " + String((agora - batimentoRelatorio) / 1000) + " s<br>";
+  h += "Vendas esperando envio à planilha: " + String(uxQueueMessagesWaiting(filaVendas)) + "<br>";
+  h += "Último aviso de venda: " + String(textoAvisoVenda[0] ? textoAvisoVenda : "nenhum ainda") + "<br>";
+  h += "Modo do bip: " + String(modoBip) + "<br>";
+  h += "Liberando água: " + String(liberando ? "sim" : "não") + (liberandoManual ? " (pelo botão)" : "") + "</div>";
+
+  h += "<div class='card'><b>Últimos eventos</b><br>";
+  for (int i = 1; i <= LOG_MAX; i++) {
+    int k = (logPos - i + LOG_MAX) % LOG_MAX;
+    if (logEventos[k].length()) h += logEventos[k] + "<br>";
+  }
+  h += "</div>";
+
+  h += "<form method='POST' action='/salvar'>";
+  h += "<label>Tempo do garrafão cheio (segundos)</label><input name='tempo' type='number' step='0.5' min='1' value='" + String(tempoGarrafaoMs / 1000.0, 1) + "'>";
+  h += "<label>Valor do Pix (R$)</label><input name='pix' type='number' step='0.01' min='0.01' value='" + valorPixTexto() + "'>";
+  h += "<label>Espera depois da última moeda (segundos)</label><input name='espera' type='number' step='0.5' min='1' value='" + String(esperaFimMoedasMs / 1000.0, 1) + "'>";
+  h += "<label><input type='checkbox' name='prop' style='width:auto' " + String(modoProporcional ? "checked" : "") + "> Vender proporcional (menos dinheiro, menos água)</label>";
+  h += "<button type='submit'>Salvar</button></form>";
+
+  h += "<div class='card'><b>Lâmpada do poste:</b> " + String(lampadaLigada ? "ACESA" : "apagada");
+  if (lampadaAuto) {
+    h += " (automática: acende " + hm(lampadaHoraLiga);
+    if (lampadaHoraSensor >= 0) h += ", só com presença a partir das " + hm(lampadaHoraSensor);
+    h += ", apaga " + hm(lampadaHoraDesliga) + ")";
+  } else h += " (manual)";
+  h += "<form method='POST' action='/lampada'><input type='hidden' name='l' value='" + String(lampadaLigada ? 0 : 1) + "'>";
+  h += "<button>" + String(lampadaLigada ? "Apagar lâmpada" : "Acender lâmpada") + "</button></form>";
+  h += "<form method='POST' action='/lampadacfg'>";
+  h += "<label><input type='checkbox' name='auto' style='width:auto' " + String(lampadaAuto ? "checked" : "") + "> Automática pelo horário</label>";
+  h += "<label>Acende às</label><input name='liga' type='time' value='" + hm(lampadaHoraLiga) + "'>";
+  h += "<label>Apaga às</label><input name='desl' type='time' value='" + hm(lampadaHoraDesliga) + "'>";
+  h += "<label>Só com sensor de presença a partir de (vazio = sem sensor)</label><input name='sens' type='time' value='" + (lampadaHoraSensor >= 0 ? hm(lampadaHoraSensor) : String("")) + "'>";
+  h += "<label>Minutos acesa depois do movimento</label><input name='smin' type='number' min='1' max='60' value='" + String(sensorMinutos) + "'>";
+  h += "<button>Salvar horário</button></form></div>";
+  h += "<form method='POST' action='/teste'><button class='teste'>Testar: liberar 1 garrafão</button></form>";
+  h += "<p>Ultima foto do DVR: " + fotoErro + "</p>";
+  h += "<form method='POST' action='/reiniciar' onsubmit=\"return confirm('Reiniciar a placa agora?')\"><button>Reiniciar a placa</button></form>";
+  h += "<p><a href='/update'>Atualizar firmware</a></p></body></html>";
+  servidor.send(200, "text/html", h);
+}
+
+void salvar() {
+  if (!autenticar()) return;
+  float t = servidor.arg("tempo").toFloat();
+  float p = servidor.arg("pix").toFloat();
+  float e = servidor.arg("espera").toFloat();
+  if (t >= 1 && t <= 600) tempoGarrafaoMs = (unsigned long)(t * 1000);
+  if (e >= 1 && e <= 60)  esperaFimMoedasMs = (unsigned long)(e * 1000);
+  if (p >= 0.01 && p <= 100 && fabs(p - valorPix) > 0.001) { valorPix = p; renovarPedido = true; }
+  modoProporcional = servidor.hasArg("prop");
+  salvarConfig();
+  servidor.sendHeader("Location", "/");
+  servidor.send(303);
+}
+
+void lampadaWeb() {
+  if (!autenticar()) return;
+  lampadaPedido = servidor.arg("l") == "1" ? 1 : 0;
+  servidor.sendHeader("Location", "/");
+  servidor.send(303);
+}
+
+void lampadaCfgWeb() {
+  if (!autenticar()) return;
+  lampadaAuto = servidor.hasArg("auto");
+  int l = parseHM(servidor.arg("liga")), d = parseHM(servidor.arg("desl"));
+  if (l >= 0) lampadaHoraLiga = l;
+  if (d >= 0) lampadaHoraDesliga = d;
+  int sm = servidor.arg("smin").toInt();
+  String sArg = servidor.arg("sens");
+  if (sArg.length() == 0) lampadaHoraSensor = -1;
+  else { int se = parseHM(sArg); if (se >= 0) lampadaHoraSensor = se; }
+  if (sm >= 1 && sm <= 60) sensorMinutos = sm;
+  lampadaUltimoAuto = -1;
+  salvarConfig();
+  lampadaMudou = true;
+  servidor.sendHeader("Location", "/");
+  servidor.send(303);
+}
+
+void teste() {
+  if (!autenticar()) return;
+  adicionarTempo(tempoGarrafaoMs);
+  servidor.sendHeader("Location", "/");
+  servidor.send(303);
+}
+
+void paginaUpdate() {
+  if (!autenticar()) return;
+  servidor.send(200, "text/html",
+    "<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<body style='font-family:sans-serif;padding:16px'><h2>Atualizar firmware</h2>"
+    "<form method='POST' action='/update' enctype='multipart/form-data'>"
+    "<input type='file' name='bin' accept='.bin'><br><br><button>Enviar</button></form></body>");
+}
+
+void reiniciarWeb() {
+  if (!autenticar()) return;
+  if (liberando || credito > 0) {        // nunca reinicia no meio de uma venda
+    servidor.send(200, "text/html", "<meta charset='utf-8'><p>Nao reinicio agora: a agua esta saindo ou ha credito. <a href='/'>voltar</a></p>");
+    return;
+  }
+  servidor.send(200, "text/html", "<meta charset='utf-8'><p>Reiniciando a placa. Espere 1 minuto e <a href='/'>abra de novo</a>.</p>");
+  delay(800);
+  reiniciarPor("reinicio pelo botao da pagina");
+}
+
+void configurarServidor() {
+  servidor.on("/", HTTP_GET, paginaInicial);
+  servidor.on("/reiniciar", HTTP_POST, reiniciarWeb);
+  servidor.on("/salvar", HTTP_POST, salvar);
+  servidor.on("/teste", HTTP_POST, teste);
+  servidor.on("/lampada", HTTP_POST, lampadaWeb);
+  servidor.on("/lampadacfg", HTTP_POST, lampadaCfgWeb);
+  servidor.on("/update", HTTP_GET, paginaUpdate);
+  servidor.on("/update", HTTP_POST,
+    []() {
+      if (!autenticar()) return;
+      servidor.send(200, "text/plain", Update.hasError() ? "Falhou. Tente de novo." : "Atualizado! Reiniciando...");
+      delay(1000);
+      ESP.restart();
+    },
+    []() {
+      if (!servidor.authenticate("admin", SENHA_PAGINA)) return;
+      HTTPUpload& up = servidor.upload();
+      esp_task_wdt_reset();
+      if (up.status == UPLOAD_FILE_START) { atualizandoFirmware = true; releDesligar(); Update.begin(UPDATE_SIZE_UNKNOWN); }
+      else if (up.status == UPLOAD_FILE_WRITE) Update.write(up.buf, up.currentSize);
+      else if (up.status == UPLOAD_FILE_END) Update.end(true);
+    });
+  servidor.begin();
+  MDNS.begin("mxagua");
+}
+
+// ---------------- Bip (buzzer) enquanto a água sai ----------------
+// Positivo do buzzer no PINO_BUZZER, negativo no GND.
+// Para testar: no Monitor Serial digite 0, 1, 2, 3 ou 4 e Enter (fica salvo).
+//   0 = sem bip   1 = bip curto a cada segundo   2 = bip duplo a cada segundo
+//   3 = apito contínuo   4 = bip rápido (3 por segundo)
+#if CONFIG_IDF_TARGET_ESP32S3
+const int PINO_BUZZER = 17;          // ESP32-S3: buzzer no GPIO 17
+#else
+const int PINO_BUZZER = 13;          // ESP32 comum: buzzer no GPIO 13
+#endif
+const int FREQ_BIP = 2500;           // tom do bip em Hz
+int modoBip = 1;
+unsigned long demoBipAte = 0;        // toca a demonstração até este momento
+bool bipTocando = false;
+
+void carregarBuzzer() {
+  pinMode(PINO_BUZZER, OUTPUT);
+  digitalWrite(PINO_BUZZER, LOW);
+  Preferences m; m.begin("bip", true); modoBip = m.getInt("modo", 1); m.end();
+  Serial.printf("Bip: modo %d (digite 0 a 4 no Monitor Serial para trocar)\n", modoBip);
+}
+
+bool bipDeveTocar(unsigned long t) {
+  unsigned long f = t % 1000;
+  switch (modoBip) {
+    case 1: return f < 120;
+    case 2: return f < 100 || (f >= 200 && f < 300);
+    case 3: return true;
+    case 4: return (t % 333) < 80;
+    default: return false;
+  }
+}
+
+void atualizarBuzzer() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c >= '0' && c <= '4') {
+      modoBip = c - '0';
+      Preferences m; m.begin("bip", false); m.putInt("modo", modoBip); m.end();
+      demoBipAte = millis() + 3000;
+      Serial.printf("Bip: modo %d salvo, tocando 3 s de teste\n", modoBip);
+    }
+  }
+  unsigned long agora = millis();
+  if (pedidoBip >= 0) { modoBip = pedidoBip; pedidoBip = -1; Preferences m; m.begin("bip", false); m.putInt("modo", modoBip); m.end(); demoBipAte = agora + 3000; Serial.printf("Bip: modo %d pelo painel\n", modoBip); } bool ativo = liberando || agora < demoBipAte;
+  bool tocar = ativo && bipDeveTocar(agora);
+  if (tocar && !bipTocando) { tone(PINO_BUZZER, FREQ_BIP); bipTocando = true; }
+  if (!tocar && bipTocando) { noTone(PINO_BUZZER); digitalWrite(PINO_BUZZER, LOW); bipTocando = false; }
+}
+
+// ---------------- Setup / Loop ----------------
+void setup() {
+  Serial.begin(115200);
+  motivoReinicio = textoMotivoBoot();
+  avisarReinicio = true;
+  Serial.println("Ultimo reinicio: " + motivoReinicio);
+  logar("Ligou: " + motivoReinicio);
+  pinMode(PINO_RELE, OUTPUT);
+  pinMode(PINO_LAMPADA, OUTPUT);
+  pinMode(PINO_SENSOR, INPUT_PULLUP);
+  digitalWrite(PINO_LAMPADA, RELE_ATIVO_EM_LOW ? HIGH : LOW);   // começa apagada
+  releDesligar();
+
+  carregarConfig();
+  carregarBuzzer();
+  filaVendas = xQueueCreate(200, sizeof(Venda));
+
+  // Recarrega as vendas que ficaram guardadas (sem internet na hora) e os totais de hoje
+  {
+    Preferences p; p.begin("fila", true);
+    filaTail = p.getUInt("t", 0);
+    filaHead = p.getUInt("h", 0);
+    if (filaHead - filaTail > 200) filaTail = filaHead - 200;   // no máximo as 200 últimas
+    for (uint32_t i = filaTail; i < filaHead; i++) {
+      char k[12]; snprintf(k, sizeof k, "v%lu", (unsigned long)i);
+      Venda v;
+      if (p.getBytes(k, &v, sizeof(Venda)) == sizeof(Venda)) xQueueSend(filaVendas, &v, 0);
+    }
+    p.end();
+    Preferences d; d.begin("dia", true);
+    diaAtualTotal = d.getUInt("dia", 0);
+    moedasHojeC = d.getUInt("m", 0);
+    pixHojeC = d.getUInt("p", 0);
+    d.end();
+    if (filaHead > filaTail) Serial.printf("Vendas guardadas de antes: %lu\n", (unsigned long)(filaHead - filaTail));
+  }
+
+  pinMode(PINO_MOEDA, INPUT_PULLUP);
+  pinMode(PINO_CAMPAINHA, INPUT_PULLUP);
+  pinMode(PINO_BOTAO, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PINO_MOEDA), isrMoeda, CHANGE);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_SENHA);
+  for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) delay(250);
+  Serial.print("IP da maquina: "); Serial.println(WiFi.localIP());
+  configTzTime("<-03>3", "a.st1.ntp.br", "pool.ntp.org");  // horário de Fortaleza
+
+  configurarServidor();
+  xTaskCreatePinnedToCore(tarefaPix, "pix", 20480, NULL, 1, NULL, 0);   // TLS (HTTPS do Mercado Pago) precisa de pilha maior
+  xTaskCreatePinnedToCore(tarefaBlynk, "blynk", 8192, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(tarefaRelatorio, "relatorio", 8192, NULL, 1, NULL, 0);
+  batimentoPix = batimentoBlynk = batimentoRelatorio = millis();
+  iniciarWatchdog();
+  Serial.println("MX Agua iniciada. Pagina: http://mxagua.local");
+}
+
+void loop() {
+  vigiar();
+  servidor.handleClient();
+
+  cuidarLampada();
+
+  // Campainha: precisa ficar apertada 80 ms (filtra ruído do fio longo)
+  if (digitalRead(PINO_CAMPAINHA) == LOW) {
+    if (botaoApertadoDesde == 0) botaoApertadoDesde = millis();
+    if (millis() - botaoApertadoDesde > 80 &&
+        (ultimaCampainha == 0 || millis() - ultimaCampainha > INTERVALO_CAMPAINHA_MS)) {
+      ultimaCampainha = millis();
+      campainhaCelular = true;
+      campainhaAlexa = true;
+      Serial.println("Campainha!");
+      logar("Campainha apertada");
+    }
+  } else {
+    botaoApertadoDesde = 0;
+  }
+
+  portENTER_CRITICAL(&mux);
+  int pix = pixPagos; pixPagos = 0;
+  int novos = pulsosMoeda; pulsosMoeda = 0;
+  unsigned long ultimo = ultimoPulsoMs;
+  int remoto = liberarRemoto; liberarRemoto = 0;
+  portEXIT_CRITICAL(&mux);
+
+  if (pix > 0) {
+    totalPix += pix;
+    adicionarTempo(tempoGarrafaoMs * pix);
+    for (int i = 0; i < pix; i++) registrarVenda('P', (uint32_t)(valorPix * 100 + 0.5), tempoGarrafaoMs);
+  }
+
+  // Comandos do app Blynk
+  if (remoto > 0) {
+    Serial.println("Liberado pelo app");
+    adicionarTempo(tempoGarrafaoMs * remoto);
+    for (int i = 0; i < remoto; i++) registrarVenda('A', 0, tempoGarrafaoMs);
+  }
+  if (pararRemoto) {
+    pararRemoto = false;
+    if (liberando) { encerrarManual(); releDesligar(); liberando = false; Serial.println("Parado pelo app"); }
+  }
+  if (salvarRemoto) { salvarRemoto = false; salvarConfig(); }
+
+  if (novos > 0) {
+    credito += novos;
+    totalMoedasPulsos += novos;
+    Serial.printf("Moeda: credito = %d pulsos (R$ %.2f)\n", credito, credito * 0.25);
+  }
+
+  if (credito >= PULSOS_GARRAFAO) {
+    int garrafoes = credito / PULSOS_GARRAFAO;
+    adicionarTempo(tempoGarrafaoMs * garrafoes);
+    registrarVenda('M', garrafoes * PULSOS_GARRAFAO * 25, tempoGarrafaoMs * garrafoes);
+    credito -= garrafoes * PULSOS_GARRAFAO;
+  }
+
+  // Botão do pino 8 (PINO_BOTAO): liga/desliga a água manualmente.
+  // Precisa ficar apertado 50 ms (filtra ruído). Um toque liga, outro toque desliga.
+  static unsigned long botaoDesde = 0;
+  static bool botaoAntes = false;
+  bool botaoPressionado = false;
+  if (digitalRead(PINO_BOTAO) == LOW) {
+    if (botaoDesde == 0) botaoDesde = millis();
+    if (millis() - botaoDesde > 50) botaoPressionado = true;
+  } else {
+    botaoDesde = 0;
+  }
+  if (botaoPressionado && !botaoAntes) {          // acabou de apertar
+    if (liberando) {
+      encerrarManual();
+      releDesligar();
+      liberando = false;
+      Serial.println("Agua desligada pelo botao.");
+      logar("Botao: agua desligada");
+    } else {
+      liberandoManual = true;
+      inicioManual = millis();
+      liberando = true;
+      inicioLiberacao = millis();
+      duracaoLiberacao = tempoGarrafaoMs;
+      releLigar();
+      Serial.println("Agua ligada pelo botao (tempo de um garrafao).");
+      logar("Botao: agua ligada");
+    }
+  }
+  botaoAntes = botaoPressionado;
+
+  if (modoProporcional && credito > 0 &&
+      ((liberando && millis() - ultimo >= 500) || millis() - ultimo >= esperaFimMoedasMs)) {
+    unsigned long ms = (tempoGarrafaoMs / PULSOS_GARRAFAO) * credito;
+    adicionarTempo(ms);
+    registrarVenda('M', credito * 25, ms);
+    credito = 0;
+  }
+
+  if (liberando && millis() - inicioLiberacao >= duracaoLiberacao) {
+    encerrarManual();
+    releDesligar();
+    liberando = false;
+    Serial.println("Agua desligada.");
+  }
+
+  atualizarBuzzer();
+  delay(2);
+}
+
+/*
+  ===================== COMO CONFIGURAR O BLYNK =====================
+  (serve para LIBERAR ou PARAR a água de longe, olhando pela câmera)
+  1. Baixe o app "Blynk IoT" no celular e crie uma conta (plano grátis serve).
+  2. No site blynk.cloud vá em Developer Zone > Templates > New Template.
+     Nome: MX Agua | Hardware: ESP32 | Conexão: WiFi.
+  3. Aba Datastreams > New Datastream > Virtual Pin:
+       V0  Liberar      Integer  0 a 1
+       V1  Tempo        Double   1 a 300   (segundos)
+       V2  Valor Pix    Double   0.5 a 20
+       V3  Proporcional Integer  0 a 1
+       V4  Parar        Integer  0 a 1
+       V5  Status       String
+       V6  Moedas R$    Double   0 a 100000
+       V7  Total Pix    Integer  0 a 100000
+       V8  Lampada      Integer  0 a 1
+       V9  Lampada auto Integer  0 a 1
+       V10 Hora acende  Integer  0 a 23
+       V11 Hora apaga   Integer  0 a 23
+       V12 Hora sensor  Integer  -1 a 23
+       V13 Min sensor   Integer  1 a 60
+  4. Salve. Vá em Devices > New Device > From template > MX Agua.
+     Copie as 3 linhas BLYNK_TEMPLATE_ID, BLYNK_TEMPLATE_NAME e
+     BLYNK_AUTH_TOKEN para o topo deste código.
+  5. No app Blynk, abra o dispositivo, entre no modo de edição e adicione:
+       Botão no V0, modo PUSH  -> "Liberar garrafão"
+       Botão no V4, modo PUSH  -> "Parar água"
+       Slider/Step no V1       -> tempo
+       Step no V2, passo 0.25  -> valor do Pix
+       Switch no V3            -> proporcional
+       Label no V5, V6 e V7    -> status e totais
+       Switch no V8            -> "Lâmpada do poste"
+       Switch no V9            -> "Lâmpada automática"
+       Step no V10 e no V11    -> horas de acender e apagar
+       Step no V12             -> a partir de que hora só acende com presença
+       Step no V13             -> minutos acesa depois do movimento
+  6. Grave o código na ESP32. Quando ela conectar, fica online no app.
+
+  AVISOS DE TRAVAMENTO E INTERNET (Blynk):
+  a. No template MX Agua, aba Events & Notifications, crie mais dois eventos,
+     com notificação Push ligada:
+       Nome: Reiniciou         | Event Code: reiniciou
+       Nome: Internet voltou   | Event Code: internet_voltou
+  b. Ainda nessa aba, abra o evento de sistema "Offline" (já vem pronto),
+     ligue as notificações e marque Push. Em "Offline Ignore Period" coloque
+     5 minutos: assim só avisa se ficar fora mais que isso (evita alarme falso).
+     Esse aviso vem do servidor do Blynk, então chega mesmo com a máquina sem
+     energia ou sem internet.
+
+  CAMPAINHA NO CELULAR (Blynk):
+  7. No template MX Agua, aba Events & Notifications > Add New Event:
+       Nome: Campainha   |  Event Code: campainha  (exatamente assim)
+       Tipo: Warning. Na aba Notifications, ligue "Enable notifications"
+       e marque Push para você. Salve o template.
+  8. No celular, deixe as notificações do app Blynk liberadas.
+     Dica: em Notifications dá para escolher um som "crítico" (toca alto).
+
+  CAMPAINHA NA ALEXA (Voice Monkey):
+  9. No app Alexa, ative a skill "Voice Monkey" e vincule a conta.
+  10. No site voicemonkey.io (painel), crie um Device (ex.: "campainha agua").
+  11. No app Alexa: Rotinas > + > Quando isto acontecer: Casa inteligente >
+      "campainha agua" > Adicionar ação: Alexa diz > Personalizado:
+      "Atenção, tem cliente na máquina de água" > escolha o Echo > Salvar.
+  12. No painel do Voice Monkey, em API / Playground, escolha o device e
+      gere o link de "trigger". Copie o link completo e cole em URL_ALEXA.
+  ====================================================================
+*/
