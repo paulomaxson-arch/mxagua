@@ -3,3 +3,11 @@
 Código da máquina de água com moedeiro e Pix (Mercado Pago), para ESP32-S3.
 
 Antes de compilar, troque os valores marcados com SEU_, SUA_, IP_DO_DVR, usuario_do_dvr e senha_do_dvr.
+
+## Versão atual: V14 (25/12/2026)
+
+- O QR do Pix se recupera sozinho: a máquina abre um pedido novo a cada 10 minutos, sem depender do cancelamento do anterior.
+- Os pedidos anteriores continuam sendo conferidos; se um deles for pago, a água é liberada.
+- Cada pedido vale 30 minutos (antes, 24 horas).
+- A página da máquina mostra "Pix agora" e "Último problema do Pix".
+- Sensor de presença no GPIO 18 (ESP32-S3).

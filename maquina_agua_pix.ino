@@ -100,7 +100,7 @@ const char* WIFI_SSID  = "SEU_WIFI";
 const char* WIFI_SENHA = "SUA_SENHA_WIFI";
 
 const char* MP_ACCESS_TOKEN    = "SEU_ACCESS_TOKEN_MERCADO_PAGO";
-const char* MP_EXTERNAL_POS_ID = "MXAGUA001CX01";
+const char* MP_EXTERNAL_POS_ID = "MXAGUA001CX02";
 
 const char* SENHA_PAGINA = "troque_esta_senha";   // troque por uma senha sua
 
@@ -119,7 +119,7 @@ const char* CHAVE_RELATORIO = "SUA_CHAVE_RELATORIO";  // a mesma CHAVE_MAQUINA d
 const char* DVR_IP      = "IP_DO_DVR";
 const int   DVR_CANAL   = 2;              // câmera "Moedeiro 2"
 const char* DVR_USUARIO = "usuario_do_dvr";   // usuário do DVR (só visualização)
-const char* DVR_SENHA   = "senha_do_dvr";                // coloque aqui a senha do mxagua_view
+const char* DVR_SENHA   = "senha_do_dvr";                // coloque aqui a senha do usuario do DVR
 
 // Os pinos se ajustam sozinhos conforme a placa escolhida no Arduino IDE.
 // Na ESP32-S3 os pinos 26 a 37 são da memória interna e NÃO podem ser usados.
@@ -129,7 +129,7 @@ const int  PINO_MOEDA = 5;           // ESP32-S3: fio branco do moedeiro no GPIO
 const int  PINO_CAMPAINHA = 6;       // ESP32-S3: botão da campainha no GPIO 6
 const int  PINO_LAMPADA   = 7;       // ESP32-S3: relé da lâmpada do poste no GPIO 7
 const int  PINO_BOTAO     = 8;       // ESP32-S3: botão LIBERAR no GPIO 8
-const int  PINO_SENSOR    = 9;       // ESP32-S3: saída OUT do sensor de presença no GPIO 9
+const int  PINO_SENSOR    = 18;      // ESP32-S3: saída OUT do sensor de presença no GPIO 18 (V12: pino 9 lia BAIXO sem fio)
 #else
 const int  PINO_RELE  = 26;          // ESP32 comum: relé no GPIO 26
 const int  PINO_MOEDA = 14;          // ESP32 comum: fio branco do moedeiro no GPIO 14
@@ -153,7 +153,11 @@ const int           REINICIO_DIARIO_HORA  = 4;      // reinício preventivo às 
 const int           PULSOS_GARRAFAO       = 6;     // R$ 1,50 = 6 pulsos de R$ 0,25
 const unsigned long FILTRO_PULSO_MS       = 20;
 const unsigned long INTERVALO_CONSULTA_MS = 3000;
-const unsigned long RENOVAR_PEDIDO_MS     = 180000;  // sem pagamento por 3 min = abre pedido novo (QR nunca fica em zero)
+const unsigned long RENOVAR_PEDIDO_MS     = 600000;  // 10 min: abre pedido novo SEM cancelar o anterior (nao derruba quem esta pagando)
+const unsigned long CANCELAR_ANTIGO_MS    = 600000;  // o pedido anterior so e cancelado 10 min depois de trocado
+const unsigned long PIX_TROCA_PEDIDO_MS   = 60000;   // 1 min sem conseguir consultar o pedido = abre outro
+const unsigned long PIX_REINICIA_MS       = 300000;  // 5 min sem conexão com o Mercado Pago = reinicia a placa
+const unsigned long PIX_REINICIA_DE_NOVO_MS = 1800000; // se já reiniciou por isso e não resolveu, espera 30 min
 
 // ============ CONFIGURAÇÕES QUE VOCÊ MUDA PELA PÁGINA ============
 // (estes são só os valores iniciais; depois vale o que estiver salvo)
@@ -208,7 +212,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "18/12/2026 - V8: Pix renova a cada 3 min sem pagamento";
+const char* FIRMWARE_VERSAO = "25/12/2026 - V14: QR do Pix se recupera sozinho";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -292,6 +296,9 @@ String valorPixTexto() {
 // ---------------- Vigia (watchdog) ----------------
 volatile unsigned long batimentoPix = 0, batimentoBlynk = 0, batimentoRelatorio = 0;
 volatile bool atualizandoFirmware = false;
+volatile unsigned long pixFalhandoDesde = 0;   // 0 = Pix funcionando; senão, desde quando está falhando
+volatile int  pixCodigoFalha = 0;              // código da última falha (negativo = nem conectou)
+const char* MOTIVO_PIX = "Pix sem conexao com o Mercado Pago";
 String motivoReinicio = "";          // enviado ao Blynk depois que reinicia
 volatile bool avisarReinicio = false;
 
@@ -348,6 +355,11 @@ void vigiar() {
   if (agora - batimentoPix > TAREFA_TRAVADA_MS)       reiniciarPor("tarefa do Pix travou");
   if (agora - batimentoBlynk > TAREFA_TRAVADA_MS)     reiniciarPor("tarefa do Blynk travou");
   if (agora - batimentoRelatorio > TAREFA_TRAVADA_MS) reiniciarPor("tarefa dos relatorios travou");
+
+  // Só reinicia quando nem conecta (código negativo). Erro de token ou do Mercado Pago não se resolve reiniciando.
+  unsigned long pixDesde = pixFalhandoDesde;
+  unsigned long limitePix = motivoReinicio == MOTIVO_PIX ? PIX_REINICIA_DE_NOVO_MS : PIX_REINICIA_MS;
+  if (pixDesde != 0 && pixCodigoFalha < 0 && millis() - pixDesde > limitePix) reiniciarPor(MOTIVO_PIX);
 
   if (REINICIO_DIARIO_HORA >= 0 && millis() > 3600000UL) {   // ligada há mais de 1 h
     struct tm t;
@@ -640,13 +652,17 @@ String gerarChave() {
 
 volatile int pixUltimoCodigo = 0;
 char pixUltimaResposta[220] = "";   // começo da resposta de erro do Mercado Pago (aparece na página)
+char pixPedidoAtual[48]   = "";     // V11: id do pedido Pix aberto agora
+char pixStatusAtual[24]   = "";     // V11: status do pedido na última consulta
+char pixUltimaConsulta[260] = "";   // V11: resposta crua (começo) da última consulta ao pedido
+volatile unsigned long pixUltimaConsultaMs = 0;
 
-bool usarValidade24h = true;   // se o Mercado Pago recusar, desliga sozinho e segue com o padrão
+bool usarValidade30min = true;   // se o Mercado Pago recusar, desliga sozinho e segue com o padrão
 
 String criarOrder() {
   String valor = valorPixTexto();
-  WiFiClientSecure cliente; cliente.setInsecure();
-  HTTPClient http; http.setTimeout(10000);
+  WiFiClientSecure cliente; cliente.setInsecure(); cliente.setHandshakeTimeout(15);
+  HTTPClient http; http.setConnectTimeout(10000); http.setTimeout(10000);
   http.begin(cliente, "https://api.mercadopago.com/v1/orders");
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", String("Bearer ") + MP_ACCESS_TOKEN);
@@ -659,7 +675,7 @@ String criarOrder() {
   doc["external_reference"] = gerarChave();
   doc["config"]["qr"]["external_pos_id"] = MP_EXTERNAL_POS_ID;
   doc["config"]["qr"]["mode"] = "static";
-  if (usarValidade24h) doc["expiration_time"] = "PT24H";   // pedido vale 24 h (o padrão era só 15 min)
+  if (usarValidade30min) doc["expiration_time"] = "PT30M";   // V14: pedido vale 30 min (pedido antigo não fica aberto no app do banco)
   doc["transactions"]["payments"][0]["amount"] = valor;
   JsonObject item = doc["items"].add<JsonObject>();
   item["title"] = "Agua garrafao";
@@ -682,42 +698,95 @@ String criarOrder() {
     }
   }
   Serial.printf("Erro ao criar pedido (%d): %s\n", codigo, resposta.c_str());
-  if (codigo == 400 && usarValidade24h) {
-    // Mercado Pago recusou a validade de 24 h: tenta de novo na hora, sem ela (como a V6)
-    usarValidade24h = false;
-    Serial.println("Validade de 24 h recusada, usando o padrao do Mercado Pago.");
-    return criarOrder();
+  if (codigo == 400 && usarValidade30min) {
+    // Mercado Pago recusou a validade de 30 min: tenta de novo na hora, sem ela (como a V6)
+    usarValidade30min = false;
+    Serial.println("Validade de 30 min recusada, usando o padrao do Mercado Pago.");
+    String id = criarOrder();
+    if (id == "") usarValidade30min = true;   // o erro não era a validade: volta a pedir 30 min
+    return id;
   }
   pixUltimoCodigo = codigo;   // aparece na página, no cartão Sistema
   snprintf(pixUltimaResposta, sizeof pixUltimaResposta, "%s", resposta.c_str());
   return "";
 }
 
-String consultarOrder(const String& id) {
-  WiFiClientSecure cliente; cliente.setInsecure();
-  HTTPClient http; http.setTimeout(10000);
+String consultarOrder(const String& id, bool principal = true) {
+  WiFiClientSecure cliente; cliente.setInsecure(); cliente.setHandshakeTimeout(15);
+  HTTPClient http; http.setConnectTimeout(10000); http.setTimeout(10000);
   http.begin(cliente, "https://api.mercadopago.com/v1/orders/" + id);
   http.addHeader("Authorization", String("Bearer ") + MP_ACCESS_TOKEN);
   int codigo = http.GET();
   String resposta = http.getString();
   http.end();
+  if (principal) {
+    snprintf(pixUltimaConsulta, sizeof pixUltimaConsulta, "HTTP %d: %s", codigo, resposta.c_str());
+    pixUltimaConsultaMs = millis();
+  }
   if (codigo == 200) {
     JsonDocument r;
     if (deserializeJson(r, resposta) == DeserializationError::Ok) return String(r["status"] | "");
   }
   if (codigo == 404) return "expired";
+  pixCodigoFalha = codigo;
   return "";
 }
 
 bool cancelarOrder(const String& id) {
-  WiFiClientSecure cliente; cliente.setInsecure();
-  HTTPClient http; http.setTimeout(10000);
+  WiFiClientSecure cliente; cliente.setInsecure(); cliente.setHandshakeTimeout(15);
+  HTTPClient http; http.setConnectTimeout(10000); http.setTimeout(10000);
   http.begin(cliente, "https://api.mercadopago.com/v1/orders/" + id + "/cancel");
   http.addHeader("Authorization", String("Bearer ") + MP_ACCESS_TOKEN);
   http.addHeader("X-Idempotency-Key", gerarChave());
   int codigo = http.POST("");
   http.end();
+  if (codigo != 200 && codigo != 201) pixCodigoFalha = codigo;   // guarda o motivo da recusa
   return codigo == 200 || codigo == 201;
+}
+
+// Último problema do Pix: aparece na página e fica salvo mesmo depois de desligar a máquina
+char pixUltimoProblema[140] = "";
+void anotarProblemaPix(const char* texto, int codigo) {   // só é chamada pela tarefa do Pix
+  struct tm t; char quando[20] = "sem relogio";
+  if (getLocalTime(&t, 10)) strftime(quando, sizeof quando, "%d/%m %H:%M", &t);
+  snprintf(pixUltimoProblema, sizeof pixUltimoProblema, "%s - %s (codigo %d, memoria %lu KB)",
+           quando, texto, codigo, (unsigned long)(ESP.getFreeHeap() / 1024));
+  memPix.putString("problema", pixUltimoProblema);
+  Serial.println(String("Pix: ") + pixUltimoProblema);
+}
+
+bool pedidoAcabou(const String& st) {
+  return st == "expired" || st == "canceled" || st == "failed" || st == "refunded" || st == "charged_back";
+}
+
+// Pedidos anteriores, trocados sem cancelar: continuam sendo olhados,
+// para o cliente que pagou um deles não ficar sem água.
+const int MAX_ANTIGOS = 4;
+String pedidosAntigos[MAX_ANTIGOS];
+unsigned long antigoDesde[MAX_ANTIGOS];
+
+void guardarAntigo(const String& id) {
+  for (int i = 0; i < MAX_ANTIGOS; i++) if (pedidosAntigos[i] == "") { pedidosAntigos[i] = id; antigoDesde[i] = millis(); return; }
+  for (int i = 1; i < MAX_ANTIGOS; i++) { pedidosAntigos[i - 1] = pedidosAntigos[i]; antigoDesde[i - 1] = antigoDesde[i]; }
+  pedidosAntigos[MAX_ANTIGOS - 1] = id; antigoDesde[MAX_ANTIGOS - 1] = millis();
+}
+
+void olharAntigos() {                       // um por vez, a cada 15 s
+  static unsigned long ultimaVez = 0; static int vez = 0;
+  if (millis() - ultimaVez < 15000) return;
+  for (int n = 0; n < MAX_ANTIGOS; n++) {
+    String& id = pedidosAntigos[vez]; unsigned long desde = antigoDesde[vez]; vez = (vez + 1) % MAX_ANTIGOS;
+    if (id == "") continue;
+    ultimaVez = millis();
+    String st = consultarOrder(id, false);
+    if (st == "processed") {
+      Serial.println("PIX PAGO (pedido anterior)!");
+      portENTER_CRITICAL(&mux); pixPagos++; portEXIT_CRITICAL(&mux);
+      id = "";
+    } else if (pedidoAcabou(st)) id = "";
+    else if (st == "created" && millis() - desde > CANCELAR_ANTIGO_MS && cancelarOrder(id)) id = "";
+    return;
+  }
 }
 
 // Núcleo 0: internet lenta nunca atrasa o desligamento da água
@@ -727,42 +796,77 @@ void tarefaPix(void*) {
   // podia ficar travado e o QR abria sem valor.
   String orderId = "";
   memPix.putString("order", "");
+  snprintf(pixUltimoProblema, sizeof pixUltimoProblema, "%s", memPix.getString("problema", "").c_str());
+
+  unsigned long pedidoAbertoEm = 0;
+  unsigned long consultaFalhaDesde = 0;    // 0 = a última consulta deu certo
+  int falhasCriar = 0, falhasCancelar = 0;
 
   for (;;) {
     batimentoPix = millis();
     if (WiFi.status() != WL_CONNECTED) {
+      pixFalhandoDesde = 0;                // sem Wi-Fi quem cuida é o vigia do Wi-Fi
+      consultaFalhaDesde = 0;
       WiFi.reconnect();
       vTaskDelay(pdMS_TO_TICKS(5000));
       continue;
     }
 
-    static unsigned long pedidoAbertoEm = 0;
-    if (orderId == "") {
+    // Abre pedido novo quando não há nenhum, ou quando o atual está preso
+    bool preso = orderId != "" &&
+                 ((consultaFalhaDesde && millis() - consultaFalhaDesde > PIX_TROCA_PEDIDO_MS) || falhasCancelar >= 2);
+    bool velho = orderId != "" && millis() - pedidoAbertoEm > RENOVAR_PEDIDO_MS;
+    if (orderId == "" || preso || velho) {
+      bool eraRenovacao = renovarPedido;
       renovarPedido = false;
-      orderId = criarOrder();
-      pedidoAbertoEm = millis();
-      memPix.putString("order", orderId);
-      if (orderId == "") { vTaskDelay(pdMS_TO_TICKS(10000)); continue; }
+      String novo = criarOrder();
+      if (novo == "") {
+        if (eraRenovacao) renovarPedido = true;
+        pixCodigoFalha = pixUltimoCodigo;
+        if (pixFalhandoDesde == 0) pixFalhandoDesde = max(1UL, millis());
+        if (++falhasCriar == 3) anotarProblemaPix("nao abriu pedido novo", pixUltimoCodigo);
+        // as primeiras tentativas são rápidas, para o QR não ficar sem pedido
+        vTaskDelay(pdMS_TO_TICKS(falhasCriar <= 3 ? 2000 : 10000));
+        if (orderId == "") continue;       // com pedido preso, segue e tenta consultar de novo
+      } else {
+        if (preso) {
+          anotarProblemaPix(consultaFalhaDesde ? "consulta falhando, pedido trocado" : "pedido nao cancelava, pedido trocado", pixCodigoFalha);
+        }
+        if (orderId != "") guardarAntigo(orderId);
+        orderId = novo;
+        pedidoAbertoEm = millis();
+        consultaFalhaDesde = 0;
+        falhasCriar = 0; falhasCancelar = 0;
+        memPix.putString("order", orderId);
+        snprintf(pixPedidoAtual, sizeof pixPedidoAtual, "%s", orderId.c_str());
+      }
+      batimentoPix = millis();
     }
 
     String status = consultarOrder(orderId);
-    if (status == "processed") {
-      Serial.println("PIX PAGO!");
-      portENTER_CRITICAL(&mux); pixPagos++; portEXIT_CRITICAL(&mux);
-      orderId = ""; memPix.putString("order", "");
-    } else if (status != "" && status != "created" && status != "at_terminal" && status != "action_required") {
-      // expirou, foi cancelado ou qualquer outro fim: abre outro na hora, o QR nunca fica vazio
-      Serial.println("Pedido Pix terminou (" + status + "), abrindo outro.");
-      orderId = ""; memPix.putString("order", "");
-    } else if (status == "created" && millis() - pedidoAbertoEm > RENOVAR_PEDIDO_MS) {
-      // ninguem pagou em 3 min (ou alguem escaneou e desistiu e o QR ficou em zero): troca o pedido
-      Serial.println("Renovando pedido Pix.");
-      if (cancelarOrder(orderId)) { orderId = ""; memPix.putString("order", ""); }
-      else pedidoAbertoEm = millis() - RENOVAR_PEDIDO_MS + 30000;   // nao cancelou: tenta de novo em 30 s
-    } else if (status == "created" && renovarPedido) {
-      // valor do Pix mudou na página: cancela o pedido antigo e abre outro com o novo valor
-      if (cancelarOrder(orderId)) { orderId = ""; memPix.putString("order", ""); }
+    snprintf(pixStatusAtual, sizeof pixStatusAtual, "%s", status == "" ? "consulta falhou" : status.c_str());
+    if (status == "") {
+      if (consultaFalhaDesde == 0) consultaFalhaDesde = max(1UL, millis());
+      if (pixFalhandoDesde == 0) pixFalhandoDesde = max(1UL, millis());
+    } else {
+      consultaFalhaDesde = 0;
+      pixFalhandoDesde = 0;
+      if (status == "processed") {
+        Serial.println("PIX PAGO!");
+        portENTER_CRITICAL(&mux); pixPagos++; portEXIT_CRITICAL(&mux);
+        orderId = ""; memPix.putString("order", "");
+      } else if (pedidoAcabou(status)) {
+        Serial.println("Pedido Pix terminou (" + status + "), abrindo outro.");
+        orderId = ""; memPix.putString("order", "");
+      } else if (renovarPedido) {
+        // o valor do Pix mudou na página: cancela o pedido com o valor antigo
+        Serial.println("Valor do Pix mudou, trocando o pedido.");
+        if (cancelarOrder(orderId)) { orderId = ""; memPix.putString("order", ""); }
+        else falhasCancelar++;             // confere se foi pago; na 2a falha abre outro assim mesmo
+      }
+      if (orderId == "") { falhasCancelar = 0; continue; }   // abre o próximo na hora, sem esperar
     }
+    olharAntigos();
     vTaskDelay(pdMS_TO_TICKS(INTERVALO_CONSULTA_MS));
   }
 }
@@ -876,7 +980,8 @@ void tarefaBlynk(void*) {
           s = "Parada";
         }
         if (credito > 0) s += " | credito R$ " + String(credito * 0.25, 2);
-        if (!liberando) s += pixUltimoCodigo == 0 ? String(" | Pix: aguardando")
+        if (!liberando) s += (pixFalhandoDesde != 0 && millis() - pixFalhandoDesde > 30000) ? String(" | Pix: FALHANDO")
+                           : pixUltimoCodigo == 0 ? String(" | Pix: aguardando")
                            : (pixUltimoCodigo == 200 || pixUltimoCodigo == 201) ? String(" | Pix: OK")
                            : String(" | Pix: ERRO ") + String(pixUltimoCodigo);
         bool mudouEstado = (liberando != ultLiberando) || (!liberando && s != ultS);
@@ -957,12 +1062,17 @@ void paginaInicial() {
   h += "Ligada há: " + String(tempoLigada) + "<br>";
   h += "Pix: último pedido criado no Mercado Pago = " + String(pixUltimoCodigo == 0 ? String("nenhuma tentativa ainda") : (pixUltimoCodigo == 200 || pixUltimoCodigo == 201 ? String("OK") : String("ERRO HTTP ") + String(pixUltimoCodigo))) + "<br>";
   if (pixUltimoCodigo != 200 && pixUltimoCodigo != 201 && pixUltimaResposta[0]) { String m = pixUltimaResposta; m.replace("<", "&lt;"); h += "Resposta do Mercado Pago: <small>" + m + "</small><br>"; }
+  h += "Pedido aberto agora: " + String(pixPedidoAtual[0] ? pixPedidoAtual : "nenhum") + "<br>";
+  h += "Status desse pedido no Mercado Pago: " + String(pixStatusAtual[0] ? pixStatusAtual : "sem consulta ainda") + "<br>";
+  h += "Ultima consulta ao pedido: " + String(pixUltimaConsultaMs ? String((agora - pixUltimaConsultaMs) / 1000) + " s atras" : String("nenhuma")) + "<br>";
+  if (pixUltimaConsulta[0]) { String c = pixUltimaConsulta; c.replace("<", "&lt;"); h += "Resposta da ultima consulta: <small>" + c + "</small><br>"; }
+  { unsigned long d = pixFalhandoDesde; h += "Pix agora: " + (d == 0 ? String("funcionando") : "FALHANDO há " + String((millis() - d) / 1000) + " s (código " + String(pixCodigoFalha) + ")") + "<br>"; }
+  h += "Último problema do Pix: " + String(pixUltimoProblema[0] ? pixUltimoProblema : "nenhum") + "<br>";
   h += "Motivo do último reinício: " + motivoReinicio + "<br>";
   h += "Memória livre: " + String(ESP.getFreeHeap() / 1024) + " KB de " + String(ESP.getHeapSize() / 1024) + " KB (mínimo já usado: " + String(ESP.getMinFreeHeap() / 1024) + " KB)<br>";
   h += "Chip: " + String(ESP.getChipModel()) + ", " + String(ESP.getCpuFreqMHz()) + " MHz<br>";
   h += "Temperatura do chip: " + String(temperatureRead(), 1) + " °C<br>";
   h += "Versão do programa: " + String(FIRMWARE_VERSAO) + "<br>";
-  h += "Tensão no pino " + String(PINO_SENSOR) + " (leitura aproximada, satura acima de ~3100 mV): " + String(analogReadMilliVolts(PINO_SENSOR)) + " mV<br>";
   h += "Tensão de 5 V e 3,3 V da fonte: só com multímetro<br>";
   h += "IP: " + WiFi.localIP().toString() + "<br>";
   h += "Blynk (app): " + String(Blynk.connected() ? "conectado" : "desconectado") + "<br>";
