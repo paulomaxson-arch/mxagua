@@ -212,7 +212,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "25/12/2026 - V15: diagnostico da maquina na pagina do app";
+const char* FIRMWARE_VERSAO = "25/12/2026 - V16: diagnostico da maquina na pagina do app";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -958,41 +958,43 @@ BLYNK_WRITE(V11) { int h = param.asInt(); if (h >= 0 && h <= 1439) { lampadaHora
 BLYNK_WRITE(V12) { int h = param.asInt(); if (h >= -1 && h <= 1439) { lampadaHoraSensor = h; lampadaUltimoAuto = -1; salvarRemoto = true; } }
 BLYNK_WRITE(V13) { int m = param.asInt(); if (m >= 1 && m <= 60) { sensorMinutos = m; salvarRemoto = true; } } extern int modoBip; volatile int pedidoBip = -1; BLYNK_WRITE(V14) { int b = param.asInt(); if (b >= 0 && b <= 4 && b != modoBip) pedidoBip = b; }
 
-// V15: manda o quadro Sistema para a página do app (pinos virtuais V20 e V21 do Blynk).
-// Envia quando algo importante muda (no máximo 1 vez a cada 30 s) e pelo menos a cada 10 min.
-void enviarDiagnostico() {
-  static unsigned long ultimoEnvio = 0, histEnviado = 0; static bool primeira = true; static String chaveAntes = "";
-  if (!primeira && millis() - ultimoEnvio < 30000) return;
-  unsigned long desde = pixFalhandoDesde;
-  bool falhando = desde != 0 && millis() - desde > 30000;
-  String chave = String(falhando) + pixPedidoAtual + String(historicoVersao);
-  if (!primeira && chave == chaveAntes && millis() - ultimoEnvio < 600000UL) return;
-  bool mandarHist = primeira || histEnviado != historicoVersao;
-  primeira = false; chaveAntes = chave; ultimoEnvio = millis();
-
-  char b[252];                                // cada pino de texto do Blynk leva até 255 letras
-  int n = snprintf(b, sizeof b,
-    "ver=V15|lig=%lu|rei=%.40s|pix=%s|fal=%lu|cod=%d|cri=%d|st=%s|ped=%s|ida=%lu|mem=%lu|min=%lu|wifi=%d|temp=%.1f|fila=%u|sen=%s",
-    millis() / 1000, motivoReinicio.c_str(), falhando ? "falhando" : "ok",
-    falhando ? (millis() - desde) / 1000 : 0UL, (int)pixCodigoFalha, (int)pixUltimoCodigo, pixStatusAtual, pixPedidoAtual,
-    pixPedidoAbertoMs ? (millis() - pixPedidoAbertoMs) / 1000 : 0UL,
-    (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getMinFreeHeap() / 1024),
-    (int)WiFi.RSSI(), temperatureRead(), (unsigned)uxQueueMessagesWaiting(filaVendas),
-    digitalRead(PINO_SENSOR) == LOW ? "1" : "0");
-  if (n >= (int)sizeof b) n = sizeof b - 1;
-  Blynk.virtualWriteBinary(V20, b, n);        // textos longos não cabem no virtualWrite comum
-
-  if (mandarHist) {
-    histEnviado = historicoVersao;
-    String h = "";
-    for (int i = 0; i < HIST_MAX; i++) if (historico[i][0]) {
-      if (h.length() + strlen(historico[i]) + 1 > 250) break;   // os mais velhos que não couberem ficam só na placa
-      if (h.length()) h += "|";
-      h += historico[i];
+// V16: o diagnóstico vai junto com o status, no pino V5 que já existe no Blynk:
+//   status #V16;ligada;motivo;falha;codigo;criacao;pedido;idade;memoria;minimo;wifi;temp;fila;sensor#problemas
+// Cada envio leva no máximo 250 letras. Quem monta a tela é a página do app.
+const int DIAG_TAM = 251;
+void juntarHistorico(char* b, int tam) {      // frases viram códigos (@1..@4) para caber mais
+  static const char* de[] = {"nao abriu pedido novo", "consulta falhando, pedido trocado", "pedido nao cancelava, pedido trocado", " (codigo "};
+  int n = strlen(b);
+  for (int i = 0; i < HIST_MAX && historico[i][0]; i++) {
+    char linha[HIST_TAM + 1]; snprintf(linha, sizeof linha, "%s", historico[i]);
+    for (int k = 0; k < 4; k++) {
+      char* p = strstr(linha, de[k]);
+      if (p) { p[0] = '@'; p[1] = '1' + k; memmove(p + 2, p + strlen(de[k]), strlen(p + strlen(de[k])) + 1); }
     }
-    if (h == "") h = "nenhum";
-    Blynk.virtualWriteBinary(V21, h.c_str(), h.length());
+    for (char* c = linha; *c; c++) if (*c == '#') *c = ' ';
+    int m = strlen(linha);
+    if (n + m + 1 >= tam) break;              // os mais velhos que não couberem ficam só na placa
+    if (i) b[n++] = '|';
+    memcpy(b + n, linha, m + 1); n += m;
   }
+}
+void enviarStatus(const String& status, bool comDiagnostico) {
+  char b[DIAG_TAM];
+  snprintf(b, sizeof b, "%.60s", status.c_str());
+  if (comDiagnostico) {
+    unsigned long desde = pixFalhandoDesde, falha = desde ? (millis() - desde) / 1000 : 0;
+    char motivo[31]; snprintf(motivo, sizeof motivo, "%s", motivoReinicio.c_str());
+    for (char* c = motivo; *c; c++) if (*c == ';' || *c == '#') *c = ',';
+    int n = strlen(b);
+    snprintf(b + n, sizeof b - n, " #V16;%lu;%s;%lu;%d;%d;%s;%lu;%lu;%lu;%d;%.0f;%u;%d#",
+      millis() / 1000, motivo, falha > 30 ? falha : 0UL, (int)pixCodigoFalha, (int)pixUltimoCodigo, pixStatusAtual,
+      pixPedidoAbertoMs ? (millis() - pixPedidoAbertoMs) / 1000 : 0UL,
+      (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getMinFreeHeap() / 1024),
+      (int)WiFi.RSSI(), temperatureRead(), (unsigned)uxQueueMessagesWaiting(filaVendas),
+      digitalRead(PINO_SENSOR) == LOW ? 1 : 0);
+    juntarHistorico(b, sizeof b);
+  }
+  Blynk.virtualWriteBinary(V5, b, strlen(b));   // textos longos não cabem no virtualWrite comum
 }
 
 void tarefaBlynk(void*) {
@@ -1052,9 +1054,14 @@ void tarefaBlynk(void*) {
                            : (pixUltimoCodigo == 200 || pixUltimoCodigo == 201) ? String(" | Pix: OK")
                            : String(" | Pix: ERRO ") + String(pixUltimoCodigo);
         bool mudouEstado = (liberando != ultLiberando) || (!liberando && s != ultS);
-        if (mudouEstado || (liberando && millis() - ultimoStatus > 5000)) {
+        // Parada: manda o diagnóstico de novo a cada 10 min, ou (no máximo 1 vez por 30 s) quando troca o pedido ou surge um problema
+        static unsigned long histEnviado = 0, pedidoEnviado = 0;
+        bool novidade = histEnviado != historicoVersao || pedidoEnviado != pixPedidoAbertoMs;
+        bool diagVelho = !liberando && (millis() - ultimoStatus > 600000UL || (novidade && millis() - ultimoStatus > 30000UL));
+        if (mudouEstado || diagVelho || (liberando && millis() - ultimoStatus > 5000)) {
+          if (!liberando) { histEnviado = historicoVersao; pedidoEnviado = pixPedidoAbertoMs; }
           ultimoStatus = millis(); ultLiberando = liberando; ultS = s;
-          Blynk.virtualWrite(V5, s);
+          enviarStatus(s, !liberando);
         }
         float m = totalMoedasPulsos * 0.25;
         if (m != ultMoedas) { ultMoedas = m; Blynk.virtualWrite(V6, m); }
@@ -1073,7 +1080,6 @@ void tarefaBlynk(void*) {
       } else {
         wifiFracoDesde = 0;
       }
-      if (Blynk.connected()) enviarDiagnostico();
       if (lampadaMudou && Blynk.connected()) {
         lampadaMudou = false;
         Blynk.virtualWrite(V8, lampadaLigada ? 1 : 0);
@@ -1510,7 +1516,7 @@ void loop() {
        V2  Valor Pix    Double   0.5 a 20
        V3  Proporcional Integer  0 a 1
        V4  Parar        Integer  0 a 1
-       V5  Status       String
+       V5  Status       String   (V16: leva tambem o diagnostico para a pagina do app)
        V6  Moedas R$    Double   0 a 100000
        V7  Total Pix    Integer  0 a 100000
        V8  Lampada      Integer  0 a 1
@@ -1519,8 +1525,6 @@ void loop() {
        V11 Hora apaga   Integer  0 a 23
        V12 Hora sensor  Integer  -1 a 23
        V13 Min sensor   Integer  1 a 60
-       V20 Diagnostico  String   (V15: quadro Sistema na pagina do app)
-       V21 Historico    String   (V15: ultimos problemas na pagina do app)
   4. Salve. Vá em Devices > New Device > From template > MX Agua.
      Copie as 3 linhas BLYNK_TEMPLATE_ID, BLYNK_TEMPLATE_NAME e
      BLYNK_AUTH_TOKEN para o topo deste código.

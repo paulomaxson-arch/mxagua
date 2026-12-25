@@ -1,6 +1,6 @@
 # Diagnóstico da máquina MX Água
 
-Como ler o quadro **Diagnóstico da máquina** na página do app (a partir da V15) e o quadro **Sistema** na página da própria máquina.
+Como ler o quadro **Diagnóstico da máquina** na página do app (a partir da V16) e o quadro **Sistema** na página da própria máquina.
 
 A máquina envia os dados sozinha, a cada 10 minutos ou quando algo importante muda. Os dados só aparecem depois de entrar com a senha do painel. Nenhum registro é gravado neste repositório, que é público.
 
@@ -59,11 +59,6 @@ A placa guarda os 6 últimos, mesmo sem energia. O app mostra os que couberem no
 
 **Histórico:** em 25/12/2026 o QR ficou inválido com o pedido `created` e a consulta respondendo HTTP 200. Religar a máquina abriu um pedido novo e o QR voltou. O motivo de o pedido ter ficado ruim ainda não foi confirmado.
 
-## Configuração no Blynk (uma vez só)
+## Configuração no Blynk
 
-Crie no modelo (template) da máquina dois Datastreams do tipo **Virtual Pin**:
-
-| Pino | Nome | Tipo |
-|---|---|---|
-| V20 | Diagnostico | String |
-| V21 | Historico | String |
+Não precisa criar nada: o diagnóstico vai junto com o status da máquina, no pino V5, que já existe. Por isso o texto do status no aplicativo do Blynk fica mais comprido.
