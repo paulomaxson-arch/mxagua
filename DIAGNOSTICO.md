@@ -1,0 +1,69 @@
+# Diagnóstico da máquina MX Água
+
+Como ler o quadro **Diagnóstico da máquina** na página do app (a partir da V15) e o quadro **Sistema** na página da própria máquina.
+
+A máquina envia os dados sozinha, a cada 10 minutos ou quando algo importante muda. Os dados só aparecem depois de entrar com a senha do painel. Nenhum registro é gravado neste repositório, que é público.
+
+## O que significa cada item
+
+| Item | O que quer dizer |
+|---|---|
+| Pix | "Funcionando" ou "FALHANDO há X min". Só acusa falha depois de 30 segundos. |
+| Pedido do Pix | Situação do pedido aberto no Mercado Pago (tabela abaixo). |
+| Pedido aberto há | Idade do pedido. O normal é até cerca de 10 minutos, porque a máquina troca sozinha. |
+| Última criação de pedido | "OK" ou o código do erro (tabela abaixo). |
+| Ligada há | Tempo desde o último reinício. |
+| Motivo do último reinício | Por que a placa reiniciou. "Reinicio preventivo diario" (4 h da manhã) é normal. |
+| Sinal do Wi-Fi | De -30 a -67 é bom, de -68 a -80 é médio, abaixo de -80 é fraco. |
+| Memória livre | O mínimo é o menor valor desde que ligou. |
+| Sensor de presença | Se havia movimento no momento do envio. |
+| Vendas esperando envio | Vendas que ainda não foram para a planilha. O normal é 0. |
+
+## Situação do pedido do Pix
+
+| No app | No Mercado Pago | Significado |
+|---|---|---|
+| aberto, esperando pagamento | `created` | Normal: o QR está pronto para receber. |
+| pago | `processed` | O cliente pagou. |
+| vencido | `expired` | Passou da validade. A máquina abre outro. |
+| cancelado | `canceled` | Foi cancelado. A máquina abre outro. |
+
+## Códigos de erro
+
+| Código | Significado | O que fazer |
+|---|---|---|
+| Negativo (ex.: -1, -11) | A máquina não conseguiu conversar com o Mercado Pago. | Conferir a internet e o Wi-Fi. |
+| 400 | O Mercado Pago não aceitou os dados do pedido. | Conferir o valor do Pix e o código do caixa. |
+| 401 ou 403 | Acesso recusado. | Conferir o Access Token. |
+| 404 | Pedido ou caixa não encontrado. | Conferir o código do caixa (POS). |
+| 409 | Conflito: o pedido não podia ser alterado naquele momento. | Normalmente se resolve no pedido seguinte. |
+| 429 | Consultas demais em pouco tempo. | Esperar alguns minutos. |
+| 500 ou maior | Problema do lado do Mercado Pago. | Esperar. A máquina tenta de novo sozinha. |
+
+## Mensagens em "Últimos problemas"
+
+| Mensagem | Significado |
+|---|---|
+| nao abriu pedido novo | Três tentativas seguidas de abrir pedido falharam. A máquina continua tentando. |
+| consulta falhando, pedido trocado | A máquina ficou 1 minuto sem conseguir consultar o pedido e abriu outro. |
+| pedido nao cancelava, pedido trocado | O Mercado Pago recusou o cancelamento e a máquina abriu outro pedido. |
+| ligou: ... | A máquina foi ligada ou reiniciou, com o motivo. |
+
+A placa guarda os 6 últimos, mesmo sem energia. O app mostra os que couberem no envio, do mais novo para o mais velho.
+
+## QR Code inválido: o que fazer
+
+1. Espere até 10 minutos. A máquina abre um pedido novo sozinha.
+2. Abra o diagnóstico e tire um print **antes** de desligar a máquina.
+3. Se continuar inválido, desligue e ligue.
+
+**Histórico:** em 25/12/2026 o QR ficou inválido com o pedido `created` e a consulta respondendo HTTP 200. Religar a máquina abriu um pedido novo e o QR voltou. O motivo de o pedido ter ficado ruim ainda não foi confirmado.
+
+## Configuração no Blynk (uma vez só)
+
+Crie no modelo (template) da máquina dois Datastreams do tipo **Virtual Pin**:
+
+| Pino | Nome | Tipo |
+|---|---|---|
+| V20 | Diagnostico | String |
+| V21 | Historico | String |

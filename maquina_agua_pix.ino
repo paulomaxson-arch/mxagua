@@ -212,7 +212,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "25/12/2026 - V14: QR do Pix se recupera sozinho";
+const char* FIRMWARE_VERSAO = "25/12/2026 - V15: diagnostico da maquina na pagina do app";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -744,6 +744,19 @@ bool cancelarOrder(const String& id) {
   return codigo == 200 || codigo == 201;
 }
 
+// V15: últimos problemas (Pix e reinícios), do mais novo para o mais velho. Ficam salvos sem energia.
+const int HIST_MAX = 6, HIST_TAM = 76;
+char historico[HIST_MAX][HIST_TAM] = {};
+volatile unsigned long historicoVersao = 0;   // muda quando entra um problema novo
+volatile unsigned long pixPedidoAbertoMs = 0; // quando o pedido atual foi aberto
+void guardarHistorico(const char* texto) {    // só é chamada pela tarefa do Pix
+  memmove(historico[1], historico[0], (HIST_MAX - 1) * HIST_TAM);
+  snprintf(historico[0], HIST_TAM, "%s", texto);
+  for (char* c = historico[0]; *c; c++) if (*c == '|') *c = '/';
+  memPix.putBytes("hist", historico, sizeof historico);
+  historicoVersao = historicoVersao + 1;
+}
+
 // Último problema do Pix: aparece na página e fica salvo mesmo depois de desligar a máquina
 char pixUltimoProblema[140] = "";
 void anotarProblemaPix(const char* texto, int codigo) {   // só é chamada pela tarefa do Pix
@@ -752,6 +765,11 @@ void anotarProblemaPix(const char* texto, int codigo) {   // só é chamada pela
   snprintf(pixUltimoProblema, sizeof pixUltimoProblema, "%s - %s (codigo %d, memoria %lu KB)",
            quando, texto, codigo, (unsigned long)(ESP.getFreeHeap() / 1024));
   memPix.putString("problema", pixUltimoProblema);
+  char curto[HIST_TAM];
+  snprintf(curto, sizeof curto, "%s - %s (codigo %d)", quando, texto, codigo);
+  static String ultimoTexto = ""; static unsigned long ultimoMs = 0;
+  // o mesmo problema repetido entra no histórico só uma vez por hora (poupa a memória da placa)
+  if (ultimoTexto != texto || millis() - ultimoMs > 3600000UL) { ultimoTexto = texto; ultimoMs = millis(); guardarHistorico(curto); }
   Serial.println(String("Pix: ") + pixUltimoProblema);
 }
 
@@ -797,6 +815,9 @@ void tarefaPix(void*) {
   String orderId = "";
   memPix.putString("order", "");
   snprintf(pixUltimoProblema, sizeof pixUltimoProblema, "%s", memPix.getString("problema", "").c_str());
+  if (memPix.getBytesLength("hist") == sizeof historico) memPix.getBytes("hist", historico, sizeof historico);
+  for (int i = 0; i < HIST_MAX; i++) historico[i][HIST_TAM - 1] = 0;
+  bool anotarBoot = motivoReinicio != "reinicio preventivo diario";   // o das 4h é normal, não é problema
 
   unsigned long pedidoAbertoEm = 0;
   unsigned long consultaFalhaDesde = 0;    // 0 = a última consulta deu certo
@@ -810,6 +831,14 @@ void tarefaPix(void*) {
       WiFi.reconnect();
       vTaskDelay(pdMS_TO_TICKS(5000));
       continue;
+    }
+
+    if (anotarBoot) {
+      anotarBoot = false;
+      struct tm t; char q[20] = "sem relogio", linha[HIST_TAM];
+      if (getLocalTime(&t, 5000)) strftime(q, sizeof q, "%d/%m %H:%M", &t);
+      snprintf(linha, sizeof linha, "%s - ligou: %s", q, motivoReinicio.c_str());
+      guardarHistorico(linha);
     }
 
     // Abre pedido novo quando não há nenhum, ou quando o atual está preso
@@ -835,6 +864,7 @@ void tarefaPix(void*) {
         if (orderId != "") guardarAntigo(orderId);
         orderId = novo;
         pedidoAbertoEm = millis();
+        pixPedidoAbertoMs = pedidoAbertoEm;
         consultaFalhaDesde = 0;
         falhasCriar = 0; falhasCancelar = 0;
         memPix.putString("order", orderId);
@@ -928,6 +958,43 @@ BLYNK_WRITE(V11) { int h = param.asInt(); if (h >= 0 && h <= 1439) { lampadaHora
 BLYNK_WRITE(V12) { int h = param.asInt(); if (h >= -1 && h <= 1439) { lampadaHoraSensor = h; lampadaUltimoAuto = -1; salvarRemoto = true; } }
 BLYNK_WRITE(V13) { int m = param.asInt(); if (m >= 1 && m <= 60) { sensorMinutos = m; salvarRemoto = true; } } extern int modoBip; volatile int pedidoBip = -1; BLYNK_WRITE(V14) { int b = param.asInt(); if (b >= 0 && b <= 4 && b != modoBip) pedidoBip = b; }
 
+// V15: manda o quadro Sistema para a página do app (pinos virtuais V20 e V21 do Blynk).
+// Envia quando algo importante muda (no máximo 1 vez a cada 30 s) e pelo menos a cada 10 min.
+void enviarDiagnostico() {
+  static unsigned long ultimoEnvio = 0, histEnviado = 0; static bool primeira = true; static String chaveAntes = "";
+  if (!primeira && millis() - ultimoEnvio < 30000) return;
+  unsigned long desde = pixFalhandoDesde;
+  bool falhando = desde != 0 && millis() - desde > 30000;
+  String chave = String(falhando) + pixPedidoAtual + String(historicoVersao);
+  if (!primeira && chave == chaveAntes && millis() - ultimoEnvio < 600000UL) return;
+  bool mandarHist = primeira || histEnviado != historicoVersao;
+  primeira = false; chaveAntes = chave; ultimoEnvio = millis();
+
+  char b[252];                                // cada pino de texto do Blynk leva até 255 letras
+  int n = snprintf(b, sizeof b,
+    "ver=V15|lig=%lu|rei=%.40s|pix=%s|fal=%lu|cod=%d|cri=%d|st=%s|ped=%s|ida=%lu|mem=%lu|min=%lu|wifi=%d|temp=%.1f|fila=%u|sen=%s",
+    millis() / 1000, motivoReinicio.c_str(), falhando ? "falhando" : "ok",
+    falhando ? (millis() - desde) / 1000 : 0UL, (int)pixCodigoFalha, (int)pixUltimoCodigo, pixStatusAtual, pixPedidoAtual,
+    pixPedidoAbertoMs ? (millis() - pixPedidoAbertoMs) / 1000 : 0UL,
+    (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getMinFreeHeap() / 1024),
+    (int)WiFi.RSSI(), temperatureRead(), (unsigned)uxQueueMessagesWaiting(filaVendas),
+    digitalRead(PINO_SENSOR) == LOW ? "1" : "0");
+  if (n >= (int)sizeof b) n = sizeof b - 1;
+  Blynk.virtualWriteBinary(V20, b, n);        // textos longos não cabem no virtualWrite comum
+
+  if (mandarHist) {
+    histEnviado = historicoVersao;
+    String h = "";
+    for (int i = 0; i < HIST_MAX; i++) if (historico[i][0]) {
+      if (h.length() + strlen(historico[i]) + 1 > 250) break;   // os mais velhos que não couberem ficam só na placa
+      if (h.length()) h += "|";
+      h += historico[i];
+    }
+    if (h == "") h = "nenhum";
+    Blynk.virtualWriteBinary(V21, h.c_str(), h.length());
+  }
+}
+
 void tarefaBlynk(void*) {
   Blynk.config(BLYNK_AUTH_TOKEN);
   unsigned long ultimoStatus = 0;
@@ -1006,6 +1073,7 @@ void tarefaBlynk(void*) {
       } else {
         wifiFracoDesde = 0;
       }
+      if (Blynk.connected()) enviarDiagnostico();
       if (lampadaMudou && Blynk.connected()) {
         lampadaMudou = false;
         Blynk.virtualWrite(V8, lampadaLigada ? 1 : 0);
@@ -1451,6 +1519,8 @@ void loop() {
        V11 Hora apaga   Integer  0 a 23
        V12 Hora sensor  Integer  -1 a 23
        V13 Min sensor   Integer  1 a 60
+       V20 Diagnostico  String   (V15: quadro Sistema na pagina do app)
+       V21 Historico    String   (V15: ultimos problemas na pagina do app)
   4. Salve. Vá em Devices > New Device > From template > MX Agua.
      Copie as 3 linhas BLYNK_TEMPLATE_ID, BLYNK_TEMPLATE_NAME e
      BLYNK_AUTH_TOKEN para o topo deste código.
