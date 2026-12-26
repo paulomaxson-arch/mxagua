@@ -212,7 +212,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo, reinicio confirmado, foto leve, memoria extra e Pix das 11h33";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo, reinicio confirmado, foto leve, memoria extra, Pix das 11h33 e motivo da recusa";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -1584,6 +1584,7 @@ void paginaInicial() {
   h += "<label>Só com sensor de presença a partir de (vazio = sem sensor)</label><input name='sens' type='time' value='" + (lampadaHoraSensor >= 0 ? hm(lampadaHoraSensor) : String("")) + "'>";
   h += "<label>Minutos acesa depois do movimento</label><input name='smin' type='number' min='1' max='60' value='" + String(sensorMinutos) + "'>";
   h += "<button>Salvar horário</button></form></div>";
+  h += "<form method='POST' action='/motivos'><button>Ver motivo das recusas do Pix</button></form>";
   h += "<form method='POST' action='/teste'><button class='teste'>Testar: liberar 1 garrafão</button></form>";
   h += "<p>Ultima foto do DVR: " + fotoErro + "</p>";
   h += "<form method='POST' action='/reiniciar' onsubmit=\"return confirm('Reiniciar a placa agora?')\"><button>Reiniciar a placa</button></form>";
@@ -1657,10 +1658,64 @@ void reiniciarWeb() {
   reiniciarPor("reinicio pelo botao da pagina");
 }
 
+// ===== Motivo das recusas do Pix =====
+// So LE no Mercado Pago os pagamentos das ultimas 6 horas. Nao cria, cancela nem altera nada.
+// Roda numa tarefa a parte, para nao parar a agua nem o Pix. Nao mostra dados de quem pagou.
+volatile int motivosEstado = 0;        // 0 = nunca pedido, 1 = buscando, 2 = pronto
+String motivosTexto;                   // so a tarefa escreve (estado 1) e so a pagina le (estado 2)
+void tarefaMotivos(void*) {
+  {
+    String t;
+    WiFiClientSecure cliente; cliente.setInsecure(); cliente.setHandshakeTimeout(15);
+    HTTPClient http; http.setConnectTimeout(10000); http.setTimeout(10000); http.useHTTP10(true);
+    http.begin(cliente, "https://api.mercadopago.com/v1/payments/search?sort=date_created&criteria=desc&range=date_created&begin_date=NOW-6HOURS&end_date=NOW&limit=12");
+    http.addHeader("Authorization", String("Bearer ") + MP_ACCESS_TOKEN);
+    int codigo = http.GET();
+    if (codigo == 200) {
+      JsonDocument filtro;
+      const char* campos[] = {"date_created", "status", "status_detail", "transaction_amount", "payment_method_id"};
+      for (const char* c : campos) filtro["results"][0][c] = true;
+      JsonDocument d;
+      DeserializationError e = deserializeJson(d, http.getStream(), DeserializationOption::Filter(filtro));
+      if (e) t = String("Resposta incompleta: ") + e.c_str();
+      else {
+        for (JsonObject p : d["results"].as<JsonArray>()) {
+          t += String(p["date_created"] | "?") + " | R$ " + String(p["transaction_amount"] | 0.0f, 2) + " | " + String(p["payment_method_id"] | "?") +
+               " | <b>" + String(p["status"] | "?") + "</b> | " + String(p["status_detail"] | "?") + "<br>";
+        }
+        if (t == "") t = "O Mercado Pago nao mostrou nenhum pagamento nas ultimas 6 horas.";
+      }
+    } else t = "O Mercado Pago respondeu com o codigo " + String(codigo) + ".";
+    http.end();
+    motivosTexto = t;
+  }
+  motivosEstado = 2;
+  vTaskDelete(NULL);
+}
+void motivosWeb() {
+  if (!autenticar()) return;
+  if (servidor.method() == HTTP_POST) {
+    if (motivosEstado != 1) {
+      motivosEstado = 1;
+      if (xTaskCreatePinnedToCore(tarefaMotivos, "motivos", 16384, NULL, 1, NULL, 0) != pdPASS) { motivosTexto = "Sem memoria agora. Tente de novo."; motivosEstado = 2; }
+    }
+    servidor.sendHeader("Location", "/motivos"); servidor.send(303);
+    return;
+  }
+  String h = "<!DOCTYPE html><meta charset='utf-8'><meta name='viewport' content='width=device-width'>";
+  if (motivosEstado == 1) h += "<meta http-equiv='refresh' content='2'>";
+  h += "<body style='font-family:sans-serif;margin:16px'><h3>Pagamentos no Mercado Pago (6 horas)</h3>";
+  h += motivosEstado == 1 ? String("Buscando...") : motivosEstado == 2 ? motivosTexto : String("Toque no botao para buscar.");
+  h += "<form method='POST' action='/motivos'><button>Buscar de novo</button></form><a href='/'>voltar</a></body>";
+  servidor.send(200, "text/html", h);
+}
+
 void configurarServidor() {
   servidor.on("/", HTTP_GET, paginaInicial);
   servidor.on("/reiniciar", HTTP_POST, reiniciarWeb);
   servidor.on("/salvar", HTTP_POST, salvar);
+  servidor.on("/motivos", HTTP_GET, motivosWeb);
+  servidor.on("/motivos", HTTP_POST, motivosWeb);
   servidor.on("/teste", HTTP_POST, teste);
   servidor.on("/lampada", HTTP_POST, lampadaWeb);
   servidor.on("/lampadacfg", HTTP_POST, lampadaCfgWeb);

@@ -62,7 +62,7 @@ A placa guarda os 6 últimos, mesmo sem energia. O app mostra os que couberem no
 
 **Histórico:** em 25/12/2026 o QR ficou inválido com o pedido `created` e a consulta respondendo HTTP 200. Religar a máquina abriu um pedido novo e o QR voltou. A V16 trocava o pedido a cada 10 minutos, mas o QR voltou a ficar inválido com um pedido recém-aberto. Na V17, o pedido que dava QR inválido em dois bancos era o mesmo que o Mercado Pago recusava cancelar (erro 400), embora continuasse `created`. O motivo da recusa era `in_store_order_delete_error`, sem pagamento em andamento. Causa, repetida em caixas de teste do Mercado Pago em 26/12/2026: quando um pedido antigo vence ou é cancelado, o Mercado Pago esvazia o caixa mesmo que já exista um pedido novo nele. O novo continua `created`, mas o QR dá inválido e o cancelamento volta com esse erro. A V20 confere o caixa a cada 10 segundos e, se ele estiver vazio, abre outro pedido na hora.
 
-**Segundo Pix recusado:** na tarde de 26/12/2026, com pedidos de 30 horas, o segundo Pix seguido da mesma pessoa foi recusado em dois bancos. Às 11:33 do mesmo dia, com pedidos de 15 minutos, dois Pix seguidos tinham funcionado. A parte do Pix voltou a ser igual à das 11:33. A causa ainda não está confirmada.
+**Segundo Pix recusado:** na tarde de 26/12/2026, o segundo Pix seguido da mesma pessoa foi recusado, em dois bancos, com pedidos de 30 horas e também de 15 minutos. A causa ainda não está confirmada. O botão "Ver motivo das recusas do Pix", na página da máquina, lê no Mercado Pago a situação dos pagamentos das últimas 6 horas. Ele só lê e não mostra dados de quem pagou.
 
 ## Configuração no Blynk
 
