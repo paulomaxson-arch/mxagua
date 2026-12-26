@@ -211,7 +211,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V20 completa: QR, moedeiro e reinicio pela pagina do app";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20 ao vivo: avisa o app na hora quando o sensor muda";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -300,6 +300,10 @@ volatile int  pixCodigoFalha = 0;              // código da última falha (nega
 const char* MOTIVO_PIX = "Pix sem conexao com o Mercado Pago";
 String motivoReinicio = "";          // enviado ao Blynk depois que reinicia
 volatile bool avisarReinicio = false;
+// Quando alguém está com a página do app aberta, a placa avisa sensor, botão e campainha na hora.
+// Sem ninguém olhando ela não avisa cada movimento, para não gastar as mensagens do plano do Blynk.
+volatile unsigned long assistindoMs = 0;
+volatile bool mandarAgora = false;
 volatile unsigned long reinicioPedidoMs = 0;   // V20: pedido de reinício feito pelo app (0 = nenhum)
 
 void reiniciarPor(const char* motivo) {
@@ -1094,6 +1098,7 @@ BLYNK_WRITE(V0) {                 // Liberar garrafão
 
 BLYNK_WRITE(V5) {                 // V20: o app escreve "REINICIAR:<hora>" no pino do status
   String p = param.asStr();
+  if (p.startsWith("ASSISTINDO:")) { assistindoMs = max(1UL, millis()); mandarAgora = true; return; }   // a página está aberta
   if (!p.startsWith("REINICIAR:")) return;
   long pedido = atol(p.c_str() + 10);
   time_t agora = time(nullptr);
@@ -1180,7 +1185,7 @@ void enviarStatus(const String& status, bool comDiagnostico) {
     }
     // moedeiro: pulsos, segundos desde o último (-1 = nenhum) e pinos em BAIXO (1 moeda, 2 botão, 4 campainha)
     unsigned long ultimo = ultimoPulsoMs;
-    n = strlen(b); snprintf(b + n, sizeof b - n, ";%lu;%ld;%d#", totalMoedasPulsos, ultimo ? (long)((millis() - ultimo) / 1000) : -1L,
+    n = strlen(b); snprintf(b + n, sizeof b - n, ";%lu;%ld;%d;1#", totalMoedasPulsos, ultimo ? (long)((millis() - ultimo) / 1000) : -1L,
       (digitalRead(PINO_MOEDA) == LOW ? 1 : 0) + (digitalRead(PINO_BOTAO) == LOW ? 2 : 0) + (digitalRead(PINO_CAMPAINHA) == LOW ? 4 : 0));
     juntarHistorico(b, sizeof b);
   }
@@ -1229,7 +1234,11 @@ void tarefaBlynk(void*) {
       static bool estavaConectado = false; static unsigned long ultCheck = 0;
       if (Blynk.connected() && !estavaConectado) { ultS = ""; ultMoedas = -1; ultPix = -1; ultBip = -1; } // reconectou: manda tudo de novo
       estavaConectado = Blynk.connected();
-      if (Blynk.connected() && (liberando != ultLiberando || millis() - ultCheck > 1000)) {
+      static int pinosEnviados = -1;
+      int pinosAgora = (digitalRead(PINO_SENSOR) == LOW ? 1 : 0) + (digitalRead(PINO_BOTAO) == LOW ? 2 : 0) + (digitalRead(PINO_CAMPAINHA) == LOW ? 4 : 0);
+      bool vendo = assistindoMs != 0 && millis() - assistindoMs < 90000UL;
+      bool aoVivo = mandarAgora || (vendo && !liberando && pinosAgora != pinosEnviados && millis() - ultimoStatus >= 1000);
+      if (Blynk.connected() && (liberando != ultLiberando || aoVivo || millis() - ultCheck > 1000)) {
         ultCheck = millis();
         String s;
         if (liberando) {
@@ -1249,9 +1258,10 @@ void tarefaBlynk(void*) {
         static int caixaEnviado = -1; int caixaAgora = pixCaixaCodigo == 200 ? 1 : 0;   // V20: avisa o app quando o QR para ou volta
         bool novidade = histEnviado != historicoVersao || pedidoEnviado != pixPedidoAbertoMs || caixaEnviado != caixaAgora;
         bool diagVelho = !liberando && (millis() - ultimoStatus > 300000UL || (novidade && millis() - ultimoStatus > 30000UL));
-        if (mudouEstado || diagVelho || (liberando && millis() - ultimoStatus > 5000)) {
+        if (mudouEstado || diagVelho || aoVivo || (liberando && millis() - ultimoStatus > 5000)) {
           if (!liberando) { caixaEnviado = caixaAgora; histEnviado = historicoVersao; pedidoEnviado = pixPedidoAbertoMs; }
           ultimoStatus = millis(); ultLiberando = liberando; ultS = s;
+          mandarAgora = false; pinosEnviados = pinosAgora;
           enviarStatus(s, !liberando);
         }
         float m = totalMoedasPulsos * 0.25;

@@ -77,3 +77,9 @@ O botão fica no quadro Diagnóstico e pede dois toques. O pedido vai pelo pino 
 ## Água consumida
 
 Cada venda guarda por quantos segundos a água foi liberada. O tempo do garrafão cheio (45 s) equivale a 20 litros. É uma conta aproximada, não uma medição.
+
+## Página ao vivo
+
+Com a página aberta e em uso, ela consulta a máquina a cada 1 segundo, e a máquina avisa sensor, botão e campainha na hora (precisa da "V20 ao vivo").
+
+Cada consulta gasta uma mensagem do plano do Blynk, que no grátis é de 100 mil por mês. Por isso a página volta a consultar a cada 10 segundos depois de 5 minutos sem toque, ou depois de 2.000 consultas no dia em cada aparelho. Escondida, ela não consulta.
