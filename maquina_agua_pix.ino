@@ -212,7 +212,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo, reinicio confirmado, foto leve, memoria extra, cliente na frente e QR sempre valido";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo, reinicio confirmado, foto leve, memoria extra, cliente na frente, QR sempre valido e espera pagar";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -951,6 +951,10 @@ void olharAntigos() {                       // um por vez, a cada volta
 
 // Núcleo 0: internet lenta nunca atrasa o desligamento da água
 bool caixaVazio = false;
+// Quando alguém escaneia, o caixa parece esvaziar enquanto a pessoa paga. Abrir outro pedido nessa hora
+// pode derrubar o pagamento ("falha no pagamento, o valor sera reembolsado"). Por isso espera antes de repor.
+unsigned long vazioDesde = 0;          // 0 = o caixa não está vazio
+const unsigned long ESPERA_PAGAR_MS = 90000, ESPERA_PAGAR_CLIENTE_MS = 180000;   // a segunda vale com alguém no sensor
 // Confere o caixa a cada poucos segundos. Se vier vazio, confere de novo na volta seguinte antes de trocar o pedido.
 void vigiarCaixa(unsigned long pedidoAbertoEm) {
   static unsigned long ultima = 0; static int vazias = 0; static bool jaViu = false;
@@ -959,8 +963,8 @@ void vigiarCaixa(unsigned long pedidoAbertoEm) {
   ultima = millis();
   int codigo = lerCaixa();
   batimentoPix = millis();
-  if (codigo == 200) { jaViu = true; vazias = 0; }
-  else if (codigo == 404 && jaViu) { if (++vazias >= 2) { vazias = 0; caixaVazio = true; } }
+  if (codigo == 200) { jaViu = true; vazias = 0; caixaVazio = false; vazioDesde = 0; }
+  else if (codigo == 404 && jaViu) { if (vazioDesde == 0) vazioDesde = max(1UL, millis()); if (++vazias >= 2) { vazias = 0; caixaVazio = true; } }
   else vazias = 0;                     // sem resposta: não dá para afirmar nada
 }
 
@@ -1012,10 +1016,17 @@ void tarefaPix(void*) {
     bool esperaCliente = temCliente() && idadePedido < limite;
     bool obrigatoria = preso || renovarPedido || (refazerPedido && !esperaCliente);
     bool velho = orderId != "" && idadePedido > trocaEm && !esperaCliente;
-    if (orderId != "" && caixaVazio) {   // o pedido saiu do QR: guarda para conferir pagamento e abre outro
-      anotarProblemaPix("caixa vazio, QR reposto", 404);
-      anotarReposicao("caixa estava vazio");
-      guardarAntigo(orderId);
+    // Se foi um pedido antigo que terminou, repõe já. Senão pode ser alguém pagando: espera, conferindo o pedido.
+    bool reporVazio = caixaVazio && (refazerPedido || millis() - vazioDesde > (temCliente() ? ESPERA_PAGAR_CLIENTE_MS : ESPERA_PAGAR_MS));
+    if (orderId != "" && reporVazio) {
+      int fim = encerrarPedido(orderId);   // tenta encerrar, para não sobrar pedido aberto que esvazie o QR depois
+      batimentoPix = millis();
+      if (fim == 2) { portENTER_CRITICAL(&mux); pixPagos++; portEXIT_CRITICAL(&mux); }
+      else {
+        anotarProblemaPix("caixa vazio, QR reposto", 404);
+        anotarReposicao("caixa estava vazio");
+      }
+      if (fim == 0) guardarAntigo(orderId);
       orderId = ""; memPix.putString("order", "");
     }
     if (orderId != "" && velho && !obrigatoria) {   // troca de rotina: o novo entra por cima do atual e o QR não fica vazio
@@ -1037,7 +1048,7 @@ void tarefaPix(void*) {
       orderId = ""; memPix.putString("order", "");
     }
     if (orderId == "") {
-      renovarPedido = false; refazerPedido = false; caixaVazio = false;
+      renovarPedido = false; refazerPedido = false; caixaVazio = false; vazioDesde = 0;
       String novo = criarOrder();
       if (novo == "") {
         pixCodigoFalha = pixUltimoCodigo;
@@ -1097,7 +1108,7 @@ String cartaoQr() {
   h += "QR agora: <b>";
   if (conferido == 0) h += "ainda não conferido (espere uns 15 s)";
   else if (codigo == 200) h += "VALENDO";
-  else if (codigo == 404) h += "VAZIO, a máquina está repondo";
+  else if (codigo == 404) h += "VAZIO: pode ser alguém pagando. Se não for, a máquina repõe em até 3 min";
   else h += "sem resposta do Mercado Pago (código " + String(codigo) + ")";
   h += "</b><br>";
   if (conferido) h += "Caixa conferido há: " + String((agora - conferido) / 1000) + " s<br>";

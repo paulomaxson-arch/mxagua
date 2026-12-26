@@ -64,6 +64,8 @@ A placa guarda os 6 últimos, mesmo sem energia. O app mostra os que couberem no
 
 **Pedido de longa duração:** o pedido agora vale 30 horas (o Mercado Pago aceita até 3.600). A máquina só troca depois de um pagamento, no reinício das 4h ou se o preço mudar. Antes ele valia 15 minutos, e cada pedido vencido esvaziava o caixa. Na troca de rotina o pedido novo entra por cima do atual: em caixas de teste, o QR não ficou vazio.
 
+**Espera pagar:** em 26/12/2026 o caixa esvaziou 4 vezes em 2 minutos enquanto o QR era escaneado, e o pagamento falhou. A suspeita é que o Mercado Pago tira o pedido do caixa enquanto a pessoa paga, e a máquina abria outro por cima. Agora ela espera 90 segundos (3 minutos com alguém no sensor) antes de repor. Falta confirmar com pagamento real.
+
 ## Configuração no Blynk
 
 Não precisa criar nada: o diagnóstico vai junto com o status da máquina, no pino V5, que já existe. Por isso o texto do status no aplicativo do Blynk fica mais comprido.
