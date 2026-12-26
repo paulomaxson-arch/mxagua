@@ -2,7 +2,7 @@
 
 Como ler o quadro **Diagnóstico da máquina** na página do app (a partir da V16) e o quadro **Sistema** na página da própria máquina.
 
-A máquina envia os dados sozinha, a cada 10 minutos ou quando algo importante muda. Os dados só aparecem depois de entrar com a senha do painel. Nenhum registro é gravado neste repositório, que é público.
+A máquina envia os dados sozinha, a cada 5 minutos ou quando algo importante muda. Os dados só aparecem depois de entrar com a senha do painel. Nenhum registro é gravado neste repositório, que é público.
 
 ## O que significa cada item
 
@@ -65,3 +65,15 @@ A placa guarda os 6 últimos, mesmo sem energia. O app mostra os que couberem no
 ## Configuração no Blynk
 
 Não precisa criar nada: o diagnóstico vai junto com o status da máquina, no pino V5, que já existe. Por isso o texto do status no aplicativo do Blynk fica mais comprido.
+
+## Quadro "QR do Pix" na página do app
+
+Mostra se o QR está valendo, a hora em que a máquina informou isso, quantas vezes ela repôs o QR e as 3 últimas reposições. Precisa da V20 completa.
+
+## Reiniciar a máquina pela página do app
+
+O botão fica no quadro Diagnóstico e pede dois toques. O pedido vai pelo pino V5, que já existe, e vale por 2 minutos. A máquina não reinicia no meio de uma venda. Se ela estiver offline ou travada, o pedido não chega.
+
+## Água consumida
+
+Cada venda guarda por quantos segundos a água foi liberada. O tempo do garrafão cheio (45 s) equivale a 20 litros. É uma conta aproximada, não uma medição.

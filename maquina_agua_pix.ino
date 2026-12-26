@@ -211,7 +211,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V20 corrigida: confere o caixa, repoe o QR e explica em Sistema";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20 completa: QR, moedeiro e reinicio pela pagina do app";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -300,6 +300,7 @@ volatile int  pixCodigoFalha = 0;              // código da última falha (nega
 const char* MOTIVO_PIX = "Pix sem conexao com o Mercado Pago";
 String motivoReinicio = "";          // enviado ao Blynk depois que reinicia
 volatile bool avisarReinicio = false;
+volatile unsigned long reinicioPedidoMs = 0;   // V20: pedido de reinício feito pelo app (0 = nenhum)
 
 void reiniciarPor(const char* motivo) {
   Serial.printf("REINICIANDO: %s\n", motivo);
@@ -342,6 +343,11 @@ void vigiar() {
   if (millis() - ultimaVez < 10000) return;
   ultimaVez = millis();
   if (liberando || atualizandoFirmware || credito > 0) return;   // nunca no meio de uma venda
+  if (reinicioPedidoMs != 0) {
+    bool recente = millis() - reinicioPedidoMs < 120000UL;   // esperou a venda acabar por mais de 2 min: desiste
+    reinicioPedidoMs = 0;
+    if (recente) reiniciarPor("reinicio pelo aplicativo");
+  }
 
   bool wifiOk = WiFi.status() == WL_CONNECTED;
   if (!wifiOk) {
@@ -1086,6 +1092,14 @@ BLYNK_WRITE(V0) {                 // Liberar garrafão
   }
 }
 
+BLYNK_WRITE(V5) {                 // V20: o app escreve "REINICIAR:<hora>" no pino do status
+  String p = param.asStr();
+  if (!p.startsWith("REINICIAR:")) return;
+  long pedido = atol(p.c_str() + 10);
+  time_t agora = time(nullptr);
+  if (agora < 1700000000 || labs((long)agora - pedido) > 120) return;   // pedido velho ou sem relógio: ignora
+  reinicioPedidoMs = max(1UL, millis());
+}
 BLYNK_WRITE(V4) {                 // Parar água
   if (param.asInt() == 1) pararRemoto = true;
 }
@@ -1119,12 +1133,13 @@ BLYNK_WRITE(V13) { int m = param.asInt(); if (m >= 1 && m <= 60) { sensorMinutos
 //   status #V16;ligada;motivo;falha;codigo;criacao;pedido;idade;memoria;minimo;wifi;temp;fila;sensor#problemas
 // Cada envio leva no máximo 250 letras. Quem monta a tela é a página do app.
 const int DIAG_TAM = 251;
-void juntarHistorico(char* b, int tam) {      // frases viram códigos (@1..@4) para caber mais
-  static const char* de[] = {"nao abriu pedido novo", "consulta falhando, pedido trocado", "pedido nao cancelava, pedido trocado", " (codigo "};
+void juntarHistorico(char* b, int tam) {      // frases viram códigos (@1..@6) para caber mais
+  static const char* de[] = {"nao abriu pedido novo", "consulta falhando, pedido trocado", "pedido nao cancelava, pedido trocado", " (codigo ",
+                             "caixa vazio, QR reposto", "preso in_store_order_delete_error"};
   int n = strlen(b);
   for (int i = 0; i < HIST_MAX && historico[i][0]; i++) {
     char linha[HIST_TAM + 1]; snprintf(linha, sizeof linha, "%s", historico[i]);
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 6; k++) {
       char* p = strstr(linha, de[k]);
       if (p) { p[0] = '@'; p[1] = '1' + k; memmove(p + 2, p + strlen(de[k]), strlen(p + strlen(de[k])) + 1); }
     }
@@ -1140,15 +1155,33 @@ void enviarStatus(const String& status, bool comDiagnostico) {
   snprintf(b, sizeof b, "%.60s", status.c_str());
   if (comDiagnostico) {
     unsigned long desde = pixFalhandoDesde, falha = desde ? (millis() - desde) / 1000 : 0;
-    char motivo[31]; snprintf(motivo, sizeof motivo, "%s", motivoReinicio.c_str());
+    char motivo[27]; snprintf(motivo, sizeof motivo, "%s", motivoReinicio.c_str());
     for (char* c = motivo; *c; c++) if (*c == ';' || *c == '#') *c = ',';
     int n = strlen(b);
-    snprintf(b + n, sizeof b - n, " #V20;%lu;%s;%lu;%d;%d;%s;%lu;%lu;%lu;%d;%.0f;%u;%d#",
+    snprintf(b + n, sizeof b - n, " #V20;%lu;%s;%lu;%d;%d;%s;%lu;%lu;%lu;%d;%.0f;%u;%d",
       millis() / 1000, motivo, falha > 30 ? falha : 0UL, (int)pixCodigoFalha, (int)pixUltimoCodigo, pixStatusAtual,
       pixPedidoAbertoMs ? (millis() - pixPedidoAbertoMs) / 1000 : 0UL,
       (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getMinFreeHeap() / 1024),
       (int)WiFi.RSSI(), temperatureRead(), (unsigned)uxQueueMessagesWaiting(filaVendas),
       digitalRead(PINO_SENSOR) == LOW ? 1 : 0);
+    // V20: quadro do QR: caixa, idade da conferência, mesmo pedido, reposições (desde que ligou e total), hora e as 3 últimas
+    String noCaixa = referenciaDe(pixCaixa), daMaquina = referenciaDe(pixUltimaConsulta);
+    struct tm t; char hora[12] = "";
+    if (getLocalTime(&t, 10)) strftime(hora, sizeof hora, "%d%m%H%M", &t);
+    n = strlen(b);
+    snprintf(b + n, sizeof b - n, ";%d;%lu;%d;%lu;%lu;%s;", (int)pixCaixaCodigo, pixCaixaMs ? (millis() - pixCaixaMs) / 1000 : 0UL,
+      noCaixa != "" && noCaixa == daMaquina ? 1 : 0, (unsigned long)repoDesdeLigar, (unsigned long)repoTotal, hora);
+    for (int i = 0; i < 3 && reposicoes[i][0]; i++) {   // "26/12 11:33:10 - caixa..." vira "2612113310c"
+      char curto[13]; int m = 0;
+      for (const char* c = reposicoes[i]; *c && c < reposicoes[i] + 14 && m < 10; c++) if (*c >= '0' && *c <= '9') curto[m++] = *c;
+      if (m < 10) continue;             // sem relógio na hora
+      curto[m++] = strstr(reposicoes[i], "caixa") ? 'c' : 'a'; curto[m] = 0;
+      n = strlen(b); snprintf(b + n, sizeof b - n, "%s,", curto);
+    }
+    // moedeiro: pulsos, segundos desde o último (-1 = nenhum) e pinos em BAIXO (1 moeda, 2 botão, 4 campainha)
+    unsigned long ultimo = ultimoPulsoMs;
+    n = strlen(b); snprintf(b + n, sizeof b - n, ";%lu;%ld;%d#", totalMoedasPulsos, ultimo ? (long)((millis() - ultimo) / 1000) : -1L,
+      (digitalRead(PINO_MOEDA) == LOW ? 1 : 0) + (digitalRead(PINO_BOTAO) == LOW ? 2 : 0) + (digitalRead(PINO_CAMPAINHA) == LOW ? 4 : 0));
     juntarHistorico(b, sizeof b);
   }
   Blynk.virtualWriteBinary(V5, b, strlen(b));   // textos longos não cabem no virtualWrite comum
@@ -1213,10 +1246,11 @@ void tarefaBlynk(void*) {
         bool mudouEstado = (liberando != ultLiberando) || (!liberando && s != ultS);
         // Parada: manda o diagnóstico de novo a cada 10 min, ou (no máximo 1 vez por 30 s) quando troca o pedido ou surge um problema
         static unsigned long histEnviado = 0, pedidoEnviado = 0;
-        bool novidade = histEnviado != historicoVersao || pedidoEnviado != pixPedidoAbertoMs;
-        bool diagVelho = !liberando && (millis() - ultimoStatus > 600000UL || (novidade && millis() - ultimoStatus > 30000UL));
+        static int caixaEnviado = -1; int caixaAgora = pixCaixaCodigo == 200 ? 1 : 0;   // V20: avisa o app quando o QR para ou volta
+        bool novidade = histEnviado != historicoVersao || pedidoEnviado != pixPedidoAbertoMs || caixaEnviado != caixaAgora;
+        bool diagVelho = !liberando && (millis() - ultimoStatus > 300000UL || (novidade && millis() - ultimoStatus > 30000UL));
         if (mudouEstado || diagVelho || (liberando && millis() - ultimoStatus > 5000)) {
-          if (!liberando) { histEnviado = historicoVersao; pedidoEnviado = pixPedidoAbertoMs; }
+          if (!liberando) { caixaEnviado = caixaAgora; histEnviado = historicoVersao; pedidoEnviado = pixPedidoAbertoMs; }
           ultimoStatus = millis(); ultLiberando = liberando; ultS = s;
           enviarStatus(s, !liberando);
         }
