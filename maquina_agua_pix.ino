@@ -153,8 +153,7 @@ const int           REINICIO_DIARIO_HORA  = 4;      // reinício preventivo às 
 const int           PULSOS_GARRAFAO       = 6;     // R$ 1,50 = 6 pulsos de R$ 0,25
 const unsigned long FILTRO_PULSO_MS       = 20;
 const unsigned long INTERVALO_CONSULTA_MS = 3000;
-const unsigned long RENOVAR_PEDIDO_MS     = 300000;  // 5 min: tenta encerrar o pedido atual e abre outro (pedido preso nao aceita encerrar)
-const unsigned long CANCELAR_ANTIGO_MS    = 60000;   // pedido que nao aceitou cancelamento: tenta de novo a cada 1 min
+const unsigned long RENOVAR_PEDIDO_MS     = 600000;  // 10 min: encerra o pedido atual e abre outro (rede de seguranca)
 const unsigned long PIX_TROCA_PEDIDO_MS   = 60000;   // 1 min sem conseguir consultar o pedido = abre outro
 const unsigned long PIX_REINICIA_MS       = 300000;  // 5 min sem conexão com o Mercado Pago = reinicia a placa
 const unsigned long PIX_REINICIA_DE_NOVO_MS = 1800000; // se já reiniciou por isso e não resolveu, espera 30 min
@@ -212,7 +211,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V18: pedido Pix preso e trocado em 5 min";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V19: refaz o QR quando um pedido antigo termina";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -678,7 +677,7 @@ String criarOrder() {
   doc["external_reference"] = gerarChave();
   doc["config"]["qr"]["external_pos_id"] = MP_EXTERNAL_POS_ID;
   doc["config"]["qr"]["mode"] = "static";
-  if (usarValidadeCurta) doc["expiration_time"] = "PT15M";   // V18: vale 15 min; a máquina troca antes, a cada 5 min
+  if (usarValidadeCurta) doc["expiration_time"] = "PT15M";   // V18: vale 15 min; a máquina troca antes, aos 10 min
   doc["transactions"]["payments"][0]["amount"] = valor;
   JsonObject item = doc["items"].add<JsonObject>();
   item["title"] = "Agua garrafao";
@@ -714,6 +713,23 @@ String criarOrder() {
   return "";
 }
 
+char pixConta[24] = "", pixCaixa[260] = "";   // V19: o que está no caixa (só leitura, para diagnóstico)
+void olharCaixa() {
+  static unsigned long ultima = 0;
+  if (pixConta[0] == 0 || (ultima && millis() - ultima < 30000)) return;
+  ultima = millis();
+  WiFiClientSecure cliente; cliente.setInsecure(); cliente.setHandshakeTimeout(15);
+  HTTPClient http; http.setConnectTimeout(10000); http.setTimeout(10000);
+  http.begin(cliente, String("https://api.mercadopago.com/instore/qr/seller/collectors/") + pixConta + "/pos/" + MP_EXTERNAL_POS_ID + "/orders");
+  http.addHeader("Authorization", String("Bearer ") + MP_ACCESS_TOKEN);
+  int codigo = http.GET();
+  String resposta = codigo > 0 ? http.getString() : String("");
+  http.end();
+  struct tm t; char q[12] = "";
+  if (getLocalTime(&t, 10)) strftime(q, sizeof q, "%H:%M:%S", &t);
+  snprintf(pixCaixa, sizeof pixCaixa, "%s HTTP %d: %.220s", q, codigo, resposta.c_str());
+}
+
 String consultarOrder(const String& id, bool principal = true) {
   WiFiClientSecure cliente; cliente.setInsecure(); cliente.setHandshakeTimeout(15);
   HTTPClient http; http.setConnectTimeout(10000); http.setTimeout(10000);
@@ -731,6 +747,7 @@ String consultarOrder(const String& id, bool principal = true) {
     if (deserializeJson(r, resposta) == DeserializationError::Ok) {
       snprintf(pixPagamento, sizeof pixPagamento, "pedido %s/%s, pagamento %s/%s", r["status"] | "?", r["status_detail"] | "?",
                r["transactions"]["payments"][0]["status"] | "?", r["transactions"]["payments"][0]["status_detail"] | "?");
+      snprintf(pixConta, sizeof pixConta, "%s", (const char*)(r["user_id"] | ""));
       return String(r["status"] | "");
     }
   }
@@ -805,10 +822,12 @@ void guardarAntigo(const String& id) {
   pedidosAntigos[MAX_ANTIGOS - 1] = id; antigoDesde[MAX_ANTIGOS - 1] = millis();
 }
 
-// O caixa (QR fixo) só aceita UM pedido ativo, e um pedido pode ficar PRESO: continua "created",
-// mas o QR dá inválido e o Mercado Pago recusa o cancelamento (400). Por isso a V18 tenta encerrar o
-// pedido a cada 5 min. Se aceitar, abre outro. Se recusar, abre outro do mesmo jeito e continua
-// conferindo o antigo até ele terminar, para não perder o pagamento de quem estava pagando.
+// O QR fixo é do CAIXA, e o caixa guarda um pedido só. Quando um pedido antigo termina (vence, é pago ou
+// cancelado), o Mercado Pago parece esvaziar o caixa, mesmo que já houvesse um pedido novo nele: o novo
+// continua "created", mas o QR dá inválido e o cancelamento dele volta in_store_order_delete_error.
+// Por isso a V19 acompanha os antigos até o fim, não cancela nenhum deles e, quando um termina,
+// põe um pedido novo no caixa na mesma hora.
+bool refazerPedido = false;
 int encerrarPedido(const String& id) {       // 0 = continua aberto, 1 = terminou, 2 = foi pago
   if (cancelarOrder(id)) return 1;
   int recusa = pixCodigoFalha;
@@ -837,11 +856,8 @@ void olharAntigos() {                       // um por vez, a cada volta
       Serial.println("PIX PAGO (pedido anterior)!");
       portENTER_CRITICAL(&mux); pixPagos++; portEXIT_CRITICAL(&mux);
       fim = true;
-    } else if (st == "created" && millis() - antigoDesde[k] > CANCELAR_ANTIGO_MS) {
-      antigoDesde[k] = millis();
-      fim = cancelarOrder(id);
     } else if (st == "" && millis() - antigoDesde[k] > 7200000UL) fim = true;   // 2 h sem resposta: já venceu
-    if (fim) id = "";
+    if (fim) { id = ""; refazerPedido = true; }
     return;
   }
 }
@@ -889,7 +905,7 @@ void tarefaPix(void*) {
 
     // Troca o pedido atual: sempre encerra primeiro e só depois abre outro
     bool preso = orderId != "" && consultaFalhaDesde && millis() - consultaFalhaDesde > PIX_TROCA_PEDIDO_MS;
-    bool obrigatoria = preso || renovarPedido;
+    bool obrigatoria = preso || renovarPedido || refazerPedido;
     bool velho = orderId != "" && millis() - pedidoAbertoEm > RENOVAR_PEDIDO_MS;
     if (orderId != "" && (obrigatoria || velho)) {
       int fim = encerrarPedido(orderId);
@@ -900,7 +916,7 @@ void tarefaPix(void*) {
       orderId = ""; memPix.putString("order", "");
     }
     if (orderId == "") {
-      renovarPedido = false;
+      renovarPedido = false; refazerPedido = false;
       String novo = criarOrder();
       if (novo == "") {
         pixCodigoFalha = pixUltimoCodigo;
@@ -939,6 +955,7 @@ void tarefaPix(void*) {
       if (orderId == "") continue;   // abre o próximo na hora, sem esperar
     }
     olharAntigos();
+    olharCaixa();
     vTaskDelay(pdMS_TO_TICKS(INTERVALO_CONSULTA_MS));
   }
 }
@@ -1028,7 +1045,7 @@ void enviarStatus(const String& status, bool comDiagnostico) {
     char motivo[31]; snprintf(motivo, sizeof motivo, "%s", motivoReinicio.c_str());
     for (char* c = motivo; *c; c++) if (*c == ';' || *c == '#') *c = ',';
     int n = strlen(b);
-    snprintf(b + n, sizeof b - n, " #V18;%lu;%s;%lu;%d;%d;%s;%lu;%lu;%lu;%d;%.0f;%u;%d#",
+    snprintf(b + n, sizeof b - n, " #V19;%lu;%s;%lu;%d;%d;%s;%lu;%lu;%lu;%d;%.0f;%u;%d#",
       millis() / 1000, motivo, falha > 30 ? falha : 0UL, (int)pixCodigoFalha, (int)pixUltimoCodigo, pixStatusAtual,
       pixPedidoAbertoMs ? (millis() - pixPedidoAbertoMs) / 1000 : 0UL,
       (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getMinFreeHeap() / 1024),
@@ -1183,6 +1200,7 @@ void paginaInicial() {
   h += "Ultima consulta ao pedido: " + String(pixUltimaConsultaMs ? String((agora - pixUltimaConsultaMs) / 1000) + " s atras" : String("nenhuma")) + "<br>";
   if (pixUltimaConsulta[0]) { String c = pixUltimaConsulta; c.replace("<", "&lt;"); h += "Resposta da ultima consulta: <small>" + c + "</small><br>"; }
   { unsigned long d = pixFalhandoDesde; h += "Pix agora: " + (d == 0 ? String("funcionando") : "FALHANDO há " + String((millis() - d) / 1000) + " s (código " + String(pixCodigoFalha) + ")") + "<br>"; }
+  if (pixCaixa[0]) { String c = pixCaixa; c.replace("<", "&lt;"); h += "O que esta no caixa: <small style='word-break:break-all'>" + c + "</small><br>"; }
   if (pixUltimaRecusa[0]) { String c = pixUltimaRecusa; c.replace("<", "&lt;"); h += "Última recusa de cancelamento: <small style='word-break:break-all'>" + c + "</small><br>"; }
   h += "Último problema do Pix: " + String(pixUltimoProblema[0] ? pixUltimoProblema : "nenhum") + "<br>";
   h += "Motivo do último reinício: " + motivoReinicio + "<br>";
