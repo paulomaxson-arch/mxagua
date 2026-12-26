@@ -211,7 +211,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico e pagina ao vivo";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo e reinicio confirmado";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -295,6 +295,7 @@ String valorPixTexto() {
 // ---------------- Vigia (watchdog) ----------------
 volatile unsigned long batimentoPix = 0, batimentoBlynk = 0, batimentoRelatorio = 0;
 volatile bool atualizandoFirmware = false;
+volatile unsigned long gravacaoMs = 0;         // último pedaço recebido da gravação pela página
 volatile unsigned long pixFalhandoDesde = 0;   // 0 = Pix funcionando; senão, desde quando está falhando
 volatile int  pixCodigoFalha = 0;              // código da última falha (negativo = nem conectou)
 const char* MOTIVO_PIX = "Pix sem conexao com o Mercado Pago";
@@ -308,6 +309,7 @@ volatile bool pedirHistorico = false, testarAviso = false, salvarHoras = false;
 volatile int  horasSemVenda = 6;               // avisa depois de tantas horas sem vender (0 = não avisa); muda na página
 volatile uint32_t ultimaVendaEm = 0;           // hora da venda que acabou de sair (0 = nenhuma nova)
 volatile unsigned long reinicioPedidoMs = 0;   // V20: pedido de reinício feito pelo app (0 = nenhum)
+volatile char reinicioResposta = 0;            // o que responder à página: k = vou reiniciar, a = água saindo, c = crédito de moeda, f = gravando programa, r = relógio diferente
 
 void reiniciarPor(const char* motivo) {
   Serial.printf("REINICIANDO: %s\n", motivo);
@@ -344,17 +346,29 @@ void iniciarWatchdog() {
   esp_task_wdt_add(NULL);   // vigia o loop principal (moedas, relé, tempo da água)
 }
 
+// Reinício pedido pela página. O loop principal reinicia 3 s depois do pedido (dá tempo de responder);
+// se ele não reiniciar em 15 s, a tarefa do Blynk reinicia no lugar dele. Nunca no meio de uma venda.
+// Se a gravação pela página parar no meio, depois de 1 min sem receber nada ela deixa de impedir o reinício
+bool gravandoAgora() { return atualizandoFirmware && millis() - gravacaoMs < 60000UL; }
+char impedeReinicio() { return gravandoAgora() ? 'f' : liberando ? 'a' : credito > 0 ? 'c' : 0; }
+void cuidarReinicio(unsigned long espera) {
+  unsigned long pedido = reinicioPedidoMs;
+  if (pedido == 0) return;
+  unsigned long faz = millis() - pedido;
+  if (faz > 0x7FFFFFFFUL || faz < espera) return;          // o outro núcleo pode ter anotado agora mesmo
+  if (faz > 300000UL) { reinicioPedidoMs = 0; return; }    // esperou a venda por 5 min: desiste
+  if (impedeReinicio()) return;
+  reinicioPedidoMs = 0;
+  reiniciarPor("reinicio pelo aplicativo");
+}
+
 void vigiar() {
   esp_task_wdt_reset();
+  cuidarReinicio(3000);
   static unsigned long ultimaVez = 0, wifiCaiuEm = 0;
   if (millis() - ultimaVez < 10000) return;
   ultimaVez = millis();
-  if (liberando || atualizandoFirmware || credito > 0) return;   // nunca no meio de uma venda
-  if (reinicioPedidoMs != 0) {
-    bool recente = millis() - reinicioPedidoMs < 120000UL;   // esperou a venda acabar por mais de 2 min: desiste
-    reinicioPedidoMs = 0;
-    if (recente) reiniciarPor("reinicio pelo aplicativo");
-  }
+  if (liberando || gravandoAgora() || credito > 0) return;   // nunca no meio de uma venda
 
   bool wifiOk = WiFi.status() == WL_CONNECTED;
   if (!wifiOk) {
@@ -1108,10 +1122,16 @@ BLYNK_WRITE(V5) {                 // V20: o app escreve "REINICIAR:<hora>" no pi
   if (!testar && !horas && !p.startsWith("REINICIAR:")) return;
   long pedido = atol(p.c_str() + p.lastIndexOf(':') + 1);
   time_t agora = time(nullptr);
-  if (agora < 1700000000 || labs((long)agora - pedido) > 120) return;   // pedido velho ou sem relógio: ignora
+  bool reiniciar = !testar && !horas, semRelogio = agora < 1700000000;
+  if (semRelogio ? !reiniciar : labs((long)agora - pedido) > 120) {     // pedido velho: não obedece, mas avisa a página
+    if (reiniciar) reinicioResposta = 'r';
+    return;
+  }
   if (testar) { testarAviso = true; pedirHistorico = true; return; }
   if (horas) { int h = atoi(p.c_str() + 9); if (h >= 0 && h <= 72) { horasSemVenda = h; salvarHoras = true; } pedirHistorico = true; return; }
-  reinicioPedidoMs = max(1UL, millis());
+  char impede = impedeReinicio();
+  reinicioResposta = impede ? impede : 'k';
+  if (impede != 'c' && reinicioPedidoMs == 0) reinicioPedidoMs = max(1UL, millis());   // com água saindo, espera terminar
 }
 BLYNK_WRITE(V4) {                 // Parar água
   if (param.asInt() == 1) pararRemoto = true;
@@ -1193,7 +1213,7 @@ void enviarStatus(const String& status, bool comDiagnostico) {
     }
     // moedeiro: pulsos, segundos desde o último (-1 = nenhum) e pinos em BAIXO (1 moeda, 2 botão, 4 campainha)
     unsigned long ultimo = ultimoPulsoMs;
-    n = strlen(b); snprintf(b + n, sizeof b - n, ";%lu;%ld;%d;2#", totalMoedasPulsos, ultimo ? (long)((millis() - ultimo) / 1000) : -1L,
+    n = strlen(b); snprintf(b + n, sizeof b - n, ";%lu;%ld;%d;3#", totalMoedasPulsos, ultimo ? (long)((millis() - ultimo) / 1000) : -1L,
       (digitalRead(PINO_MOEDA) == LOW ? 1 : 0) + (digitalRead(PINO_BOTAO) == LOW ? 2 : 0) + (digitalRead(PINO_CAMPAINHA) == LOW ? 4 : 0));
     juntarHistorico(b, sizeof b);
   }
@@ -1356,6 +1376,11 @@ void tarefaBlynk(void*) {
         Blynk.logEvent("venda", txt);
       }
       if (Blynk.connected()) cuidarAvisos();
+      if (reinicioResposta != 0 && Blynk.connected()) {      // responde ao pedido de reinício: REI;<código>;<hora da máquina>
+        char r[24]; snprintf(r, sizeof r, "REI;%c;%ld", (char)reinicioResposta, (long)time(nullptr));
+        reinicioResposta = 0; Blynk.virtualWrite(V5, r); historicoMs = max(1UL, millis());
+      }
+      cuidarReinicio(15000);
       if (pedirHistorico && Blynk.connected() && !liberando) { pedirHistorico = false; enviarHistorico(); historicoMs = max(1UL, millis()); }
       if (historicoMs != 0 && (liberando || millis() - historicoMs > 4000)) { historicoMs = 0; mandarAgora = true; }
       // Economia de mensagens do Blynk (limite 100.000/mes): so envia o que mudou.
@@ -1615,10 +1640,12 @@ void configurarServidor() {
     []() {
       if (!servidor.authenticate("admin", SENHA_PAGINA)) return;
       HTTPUpload& up = servidor.upload();
+      gravacaoMs = millis();
       esp_task_wdt_reset();
       if (up.status == UPLOAD_FILE_START) { atualizandoFirmware = true; releDesligar(); Update.begin(UPDATE_SIZE_UNKNOWN); }
       else if (up.status == UPLOAD_FILE_WRITE) Update.write(up.buf, up.currentSize);
       else if (up.status == UPLOAD_FILE_END) Update.end(true);
+      else if (up.status == UPLOAD_FILE_ABORTED) { Update.abort(); atualizandoFirmware = false; }
     });
   servidor.begin();
   MDNS.begin("mxagua");
