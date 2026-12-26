@@ -153,8 +153,8 @@ const int           REINICIO_DIARIO_HORA  = 4;      // reinício preventivo às 
 
 const int           PULSOS_GARRAFAO       = 6;     // R$ 1,50 = 6 pulsos de R$ 0,25
 const unsigned long FILTRO_PULSO_MS       = 20;
-const unsigned long INTERVALO_CONSULTA_MS = 3000;
-const unsigned long RENOVAR_PEDIDO_MS     = 600000;  // 10 min: encerra o pedido atual e abre outro (rede de seguranca)
+const unsigned long INTERVALO_CONSULTA_MS = 2000;
+const unsigned long RENOVAR_PEDIDO_MS     = 90000000UL;  // 25 h: so se o reinicio das 4h nao acontecer
 const unsigned long PIX_TROCA_PEDIDO_MS   = 60000;   // 1 min sem conseguir consultar o pedido = abre outro
 const unsigned long PIX_REINICIA_MS       = 300000;  // 5 min sem conexão com o Mercado Pago = reinicia a placa
 const unsigned long PIX_REINICIA_DE_NOVO_MS = 1800000; // se já reiniciou por isso e não resolveu, espera 30 min
@@ -212,7 +212,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo, reinicio confirmado, foto leve, memoria extra, Pix das 11h33 e motivo da recusa 2";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo, reinicio confirmado, foto leve, memoria extra, motivo da recusa e QR sem bola de neve";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -721,7 +721,7 @@ char pixMotivoRecusa[30] = "";      // V18: só o código dela (ex.: instore_ord
 char pixUltimaConsulta[260] = "";   // V11: resposta crua (começo) da última consulta ao pedido
 volatile unsigned long pixUltimaConsultaMs = 0;
 
-bool usarValidadeCurta = true;   // se o Mercado Pago recusar, desliga sozinho e segue com o padrão
+bool usarValidadeLonga = true;   // se o Mercado Pago recusar, desliga sozinho e segue com o padrão
 
 String criarOrder() {
   String valor = valorPixTexto();
@@ -739,7 +739,7 @@ String criarOrder() {
   doc["external_reference"] = gerarChave();
   doc["config"]["qr"]["external_pos_id"] = MP_EXTERNAL_POS_ID;
   doc["config"]["qr"]["mode"] = "static";
-  if (usarValidadeCurta) doc["expiration_time"] = "PT15M";   // V18: vale 15 min; a máquina troca antes, aos 10 min
+  if (usarValidadeLonga) doc["expiration_time"] = "PT3000H";   // vale 125 dias. Com 15 min, cada pedido vencido esvaziava o QR e deixava outro para vencer depois
   doc["transactions"]["payments"][0]["amount"] = valor;
   JsonObject item = doc["items"].add<JsonObject>();
   item["title"] = "Agua garrafao";
@@ -762,12 +762,12 @@ String criarOrder() {
     }
   }
   Serial.printf("Erro ao criar pedido (%d): %s\n", codigo, resposta.c_str());
-  if (codigo == 400 && usarValidadeCurta) {
-    // Mercado Pago recusou a validade de 15 min: tenta de novo na hora, sem ela (como a V6)
-    usarValidadeCurta = false;
-    Serial.println("Validade de 15 min recusada, usando o padrao do Mercado Pago.");
+  if (codigo == 400 && usarValidadeLonga) {
+    // Mercado Pago recusou a validade longa: tenta de novo na hora, sem ela (e a máquina troca aos 10 min)
+    usarValidadeLonga = false;
+    Serial.println("Validade longa recusada, usando o padrao do Mercado Pago.");
     String id = criarOrder();
-    if (id == "") usarValidadeCurta = true;   // o erro não era a validade: volta a pedir 15 min
+    if (id == "") usarValidadeLonga = true;   // o erro não era a validade: volta a pedir a longa
     return id;
   }
   pixUltimoCodigo = codigo;   // aparece na página, no cartão Sistema
@@ -880,9 +880,10 @@ String pedidosAntigos[MAX_ANTIGOS];
 unsigned long antigoDesde[MAX_ANTIGOS];
 
 void guardarAntigo(const String& id) {
-  for (int i = 0; i < MAX_ANTIGOS; i++) if (pedidosAntigos[i] == "") { pedidosAntigos[i] = id; antigoDesde[i] = millis(); return; }
-  for (int i = 1; i < MAX_ANTIGOS; i++) { pedidosAntigos[i - 1] = pedidosAntigos[i]; antigoDesde[i - 1] = antigoDesde[i]; }
-  pedidosAntigos[MAX_ANTIGOS - 1] = id; antigoDesde[MAX_ANTIGOS - 1] = millis();
+  int k = -1;                            // lugar vago; se não houver, sai o mais antigo de todos
+  for (int i = 0; i < MAX_ANTIGOS && k < 0; i++) if (pedidosAntigos[i] == "") k = i;
+  if (k < 0) { k = 0; for (int i = 1; i < MAX_ANTIGOS; i++) if (millis() - antigoDesde[i] > millis() - antigoDesde[k]) k = i; }
+  pedidosAntigos[k] = id; antigoDesde[k] = millis();
 }
 
 // V20: quantas vezes o QR foi reposto e quando (fica guardado mesmo se a máquina desligar)
@@ -909,6 +910,7 @@ void carregarReposicoes() {
 // mas o QR dá inválido e o cancelamento dele volta in_store_order_delete_error (repetido em caixas de
 // teste em 26/12/2026). A V20 confere o próprio caixa e, se ele estiver vazio, abre outro pedido na hora.
 bool refazerPedido = false;
+bool conferirJa = false;               // um pedido antigo terminou: o caixa pode ter esvaziado, confere na hora
 int encerrarPedido(const String& id) {       // 0 = continua aberto, 1 = terminou, 2 = foi pago
   if (cancelarOrder(id)) return 1;
   int recusa = pixCodigoFalha;
@@ -937,25 +939,30 @@ void olharAntigos() {                       // um por vez, a cada volta
       Serial.println("PIX PAGO (pedido anterior)!");
       portENTER_CRITICAL(&mux); pixPagos++; portEXIT_CRITICAL(&mux);
       fim = true;
-    } else if (st == "" && millis() - antigoDesde[k] > 7200000UL) fim = true;   // 2 h sem resposta: já venceu
-    if (fim) { id = ""; refazerPedido = true; }
+    }
+    if (fim) conferirJa = true;          // não mexe no pedido atual: só repõe se o caixa estiver mesmo vazio
+    else if (millis() - antigoDesde[k] > 1800000UL) fim = true;   // 30 min: ninguém mais está pagando esse
+    if (fim) id = "";
     return;
   }
 }
 
 // Núcleo 0: internet lenta nunca atrasa o desligamento da água
 bool caixaVazio = false;
-// Confere o caixa a cada 10 s. Se vier vazio, confere de novo na volta seguinte antes de trocar o pedido.
+// Confere o caixa a cada volta (uns 5 s). Se vier vazio, confere de novo em meio segundo e já libera a troca.
 void vigiarCaixa(unsigned long pedidoAbertoEm) {
-  static unsigned long ultima = 0; static int vazias = 0; static bool jaViu = false;
-  if (millis() - pedidoAbertoEm < 5000) { vazias = 0; return; }   // pedido recém-aberto
-  if (vazias == 0 && ultima && millis() - ultima < 10000) return;
-  ultima = millis();
+  static unsigned long ultima = 0; static bool jaViu = false;
+  if (millis() - pedidoAbertoEm < 3000) return;                   // pedido recém-aberto
+  if (!conferirJa && ultima && millis() - ultima < 2000) return;
+  ultima = millis(); conferirJa = false;
   int codigo = lerCaixa();
   batimentoPix = millis();
-  if (codigo == 200) { jaViu = true; vazias = 0; }
-  else if (codigo == 404 && jaViu) { if (++vazias >= 2) { vazias = 0; caixaVazio = true; } }
-  else vazias = 0;                     // sem resposta: não dá para afirmar nada
+  if (codigo == 404 && jaViu) {
+    vTaskDelay(pdMS_TO_TICKS(500));
+    if (lerCaixa() == 404) caixaVazio = true;
+    batimentoPix = millis();
+  }
+  if (codigo == 200) jaViu = true;     // sem resposta: não dá para afirmar nada
 }
 
 void tarefaPix(void*) {
@@ -1002,7 +1009,7 @@ void tarefaPix(void*) {
     // Troca o pedido atual: sempre encerra primeiro e só depois abre outro
     bool preso = orderId != "" && consultaFalhaDesde && millis() - consultaFalhaDesde > PIX_TROCA_PEDIDO_MS;
     bool obrigatoria = preso || renovarPedido || refazerPedido;
-    bool velho = orderId != "" && millis() - pedidoAbertoEm > RENOVAR_PEDIDO_MS;
+    bool velho = orderId != "" && millis() - pedidoAbertoEm > (usarValidadeLonga ? RENOVAR_PEDIDO_MS : 600000UL);
     if (orderId != "" && caixaVazio) {   // o pedido saiu do QR: guarda para conferir pagamento e abre outro
       anotarProblemaPix("caixa vazio, QR reposto", 404);
       anotarReposicao("caixa estava vazio");
@@ -1059,6 +1066,7 @@ void tarefaPix(void*) {
     }
     olharAntigos();
     vigiarCaixa(pedidoAbertoEm);
+    if (caixaVazio) continue;            // repõe na hora, sem esperar a próxima volta
     vTaskDelay(pdMS_TO_TICKS(INTERVALO_CONSULTA_MS));
   }
 }
@@ -1086,7 +1094,7 @@ String cartaoQr() {
   String noCaixa = referenciaDe(pixCaixa), daMaquina = referenciaDe(pixUltimaConsulta);
   if (codigo == 200 && noCaixa != "" && daMaquina != "")
     h += "O pedido do caixa é o da máquina: " + String(noCaixa == daMaquina ? "sim" : "não (se continuar assim por 30 s, tire uma foto)") + "<br>";
-  if (aberto) h += "Pedido atual aberto há: " + String((agora - aberto) / 1000) + " s (vale 15 min; a máquina troca aos 10)<br>Situação: " + String(pixPagamento) + "<br>";
+  if (aberto) h += "Pedido atual aberto há: " + String((agora - aberto) / 1000) + " s (" + String(usarValidadeLonga ? "vale 125 dias; a máquina troca às 4h, no reinício" : "vale 15 min; a máquina troca aos 10") + ")<br>Situação: " + String(pixPagamento) + "<br>";
   h += "QR reposto sozinho: " + String((unsigned long)repoDesdeLigar) + " vez(es) desde que ligou, " + String((unsigned long)repoTotal) + " no total<br>";
   h += "<b>Últimas reposições</b><br>";
   if (!reposicoes[0][0]) h += "nenhuma ainda<br>";

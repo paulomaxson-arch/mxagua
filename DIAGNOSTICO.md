@@ -10,7 +10,7 @@ A máquina envia os dados sozinha, a cada 5 minutos ou quando algo importante mu
 |---|---|
 | Pix | "Funcionando" ou "FALHANDO há X min". Só acusa falha depois de 30 segundos. |
 | Pedido do Pix | Situação do pedido aberto no Mercado Pago (tabela abaixo). |
-| Pedido aberto há | Idade do pedido. O normal é até cerca de 10 minutos, porque a máquina troca sozinha. |
+| Pedido aberto há | Idade do pedido. O normal é até 24 horas: a máquina só troca sozinha às 4h, no reinício. |
 | Última criação de pedido | "OK" ou o código do erro (tabela abaixo). |
 | Ligada há | Tempo desde o último reinício. |
 | Motivo do último reinício | Por que a placa reiniciou. "Reinicio preventivo diario" (4 h da manhã) é normal. |
@@ -102,3 +102,5 @@ A máquina guarda os 8 últimos reinícios, com data e motivo, e os 11 últimos 
 ## Planilha
 
 No relatório, escolha o período e toque em "Baixar planilha deste período". O arquivo é montado no próprio aparelho.
+
+**Reposição em bola de neve (corrigido em 26/12/2026):** com pedidos de 15 minutos, cada pedido vencido esvaziava o QR, a máquina repunha e o pedido anterior ficava para vencer depois, esvaziando de novo. Foram 197 reposições em cerca de 4 horas. Agora o pedido vale 125 dias, um pedido antigo que termina não derruba o atual e o caixa é conferido a cada poucos segundos.
