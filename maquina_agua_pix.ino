@@ -212,7 +212,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo, reinicio confirmado, foto leve, memoria extra, Pix das 11h33 e motivo da recusa";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo, reinicio confirmado, foto leve, memoria extra, Pix das 11h33 e motivo da recusa 2";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -1663,31 +1663,51 @@ void reiniciarWeb() {
 // Roda numa tarefa a parte, para nao parar a agua nem o Pix. Nao mostra dados de quem pagou.
 volatile int motivosEstado = 0;        // 0 = nunca pedido, 1 = buscando, 2 = pronto
 String motivosTexto;                   // so a tarefa escreve (estado 1) e so a pagina le (estado 2)
+// Junta na lista os pagamentos de uma resposta. Devolve quantos achou.
+int lerMotivos(const String& resposta, String& t, String& erro) {
+  JsonDocument filtro;
+  const char* campos[] = {"date_created", "status", "status_detail", "transaction_amount", "payment_method_id"};
+  for (const char* c : campos) filtro["results"][0][c] = true;
+  JsonDocument d;
+  DeserializationError e = deserializeJson(d, resposta, DeserializationOption::Filter(filtro));
+  if (e) erro = String(e.c_str()) + ", " + String(resposta.length()) + " letras";
+  int n = 0;                           // mesmo cortada, mostra o que deu para ler
+  for (JsonObject p : d["results"].as<JsonArray>()) {
+    n++;
+    char valor[16]; snprintf(valor, sizeof valor, "%.2f", (double)(p["transaction_amount"] | 0.0f));
+    t += String(p["date_created"] | "?") + " | R$ " + valor + " | " + String(p["payment_method_id"] | "?") +
+         " | <b>" + String(p["status"] | "?") + "</b> | " + String(p["status_detail"] | "?") + "<br>";
+  }
+  return n;
+}
 void tarefaMotivos(void*) {
   {
-    String t;
-    WiFiClientSecure cliente; cliente.setInsecure(); cliente.setHandshakeTimeout(15);
-    HTTPClient http; http.setConnectTimeout(10000); http.setTimeout(10000); http.useHTTP10(true);
-    http.begin(cliente, "https://api.mercadopago.com/v1/payments/search?sort=date_created&criteria=desc&range=date_created&begin_date=NOW-6HOURS&end_date=NOW&limit=12");
-    http.addHeader("Authorization", String("Bearer ") + MP_ACCESS_TOKEN);
-    int codigo = http.GET();
-    if (codigo == 200) {
-      JsonDocument filtro;
-      const char* campos[] = {"date_created", "status", "status_detail", "transaction_amount", "payment_method_id"};
-      for (const char* c : campos) filtro["results"][0][c] = true;
-      JsonDocument d;
-      DeserializationError e = deserializeJson(d, http.getStream(), DeserializationOption::Filter(filtro));
-      if (e) t = String("Resposta incompleta: ") + e.c_str();
-      else {
-        for (JsonObject p : d["results"].as<JsonArray>()) {
-          t += String(p["date_created"] | "?") + " | R$ " + String(p["transaction_amount"] | 0.0f, 2) + " | " + String(p["payment_method_id"] | "?") +
-               " | <b>" + String(p["status"] | "?") + "</b> | " + String(p["status_detail"] | "?") + "<br>";
-        }
-        if (t == "") t = "O Mercado Pago nao mostrou nenhum pagamento nas ultimas 6 horas.";
+    String t, avisos;
+    int total = 0;
+    for (int pagina = 0; pagina < 5; pagina++) {        // 3 por vez: respostas pequenas chegam inteiras
+      int achou = -1; String erro;
+      for (int tentativa = 0; tentativa < 3 && achou < 0; tentativa++) {
+        if (tentativa) vTaskDelay(pdMS_TO_TICKS(1500));
+        erro = "";
+        WiFiClientSecure cliente; cliente.setInsecure(); cliente.setHandshakeTimeout(15);
+        HTTPClient http; http.setConnectTimeout(10000); http.setTimeout(10000);
+        http.begin(cliente, String("https://api.mercadopago.com/v1/payments/search?sort=date_created&criteria=desc&range=date_created&begin_date=NOW-6HOURS&end_date=NOW&limit=3&offset=") + String(pagina * 3));
+        http.addHeader("Authorization", String("Bearer ") + MP_ACCESS_TOKEN);
+        int codigo = http.GET();
+        String resposta = codigo > 0 ? http.getString() : String("");
+        http.end();
+        if (codigo != 200) { erro = "codigo " + String(codigo); continue; }
+        String parte;
+        int n = lerMotivos(resposta, parte, erro);
+        if (erro == "" || tentativa == 2) { t += parte; achou = n; }
       }
-    } else t = "O Mercado Pago respondeu com o codigo " + String(codigo) + ".";
-    http.end();
-    motivosTexto = t;
+      if (erro != "") avisos += "Pagina " + String(pagina + 1) + ": " + erro + "<br>";
+      if (achou < 0) break;
+      total += achou;
+      if (achou < 3 && erro == "") break;               // acabou a lista
+    }
+    if (total == 0 && avisos == "") t = "O Mercado Pago nao mostrou nenhum pagamento nas ultimas 6 horas.";
+    motivosTexto = t + (avisos != "" ? "<p>Avisos:<br>" + avisos + "</p>" : String(""));
   }
   motivosEstado = 2;
   vTaskDelete(NULL);
