@@ -62,6 +62,8 @@ A placa guarda os 6 últimos, mesmo sem energia. O app mostra os que couberem no
 
 **Histórico:** em 25/12/2026 o QR ficou inválido com o pedido `created` e a consulta respondendo HTTP 200. Religar a máquina abriu um pedido novo e o QR voltou. A V16 trocava o pedido a cada 10 minutos, mas o QR voltou a ficar inválido com um pedido recém-aberto. Na V17, o pedido que dava QR inválido em dois bancos era o mesmo que o Mercado Pago recusava cancelar (erro 400), embora continuasse `created`. O motivo da recusa era `in_store_order_delete_error`, sem pagamento em andamento. Causa, repetida em caixas de teste do Mercado Pago em 26/12/2026: quando um pedido antigo vence ou é cancelado, o Mercado Pago esvazia o caixa mesmo que já exista um pedido novo nele. O novo continua `created`, mas o QR dá inválido e o cancelamento volta com esse erro. A V20 confere o caixa a cada 10 segundos e, se ele estiver vazio, abre outro pedido na hora.
 
+**Pedido de longa duração:** o pedido agora vale 30 horas (o Mercado Pago aceita até 3.600). A máquina só troca depois de um pagamento, no reinício das 4h ou se o preço mudar. Antes ele valia 15 minutos, e cada pedido vencido esvaziava o caixa. Na troca de rotina o pedido novo entra por cima do atual: em caixas de teste, o QR não ficou vazio.
+
 ## Configuração no Blynk
 
 Não precisa criar nada: o diagnóstico vai junto com o status da máquina, no pino V5, que já existe. Por isso o texto do status no aplicativo do Blynk fica mais comprido.
