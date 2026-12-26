@@ -4,7 +4,12 @@ Código da máquina de água com moedeiro e Pix (Mercado Pago), para ESP32-S3.
 
 Antes de compilar, troque os valores marcados com SEU_, SUA_, IP_DO_DVR, usuario_do_dvr e senha_do_dvr.
 
-## Versão atual: V16 (25/12/2026)
+## Versão atual: V17
+
+- Um pedido Pix de cada vez: encerra o anterior antes de abrir outro, inclusive ao ligar.
+- Troca o pedido a cada 35 minutos (10 na primeira hora). Cada pedido vale 1 hora.
+
+## V16 (25/12/2026)
 
 - A máquina envia o diagnóstico e os últimos problemas para a página do app. Não precisa criar pinos novos no Blynk.
 - Significado de cada item e código de erro: [DIAGNOSTICO.md](DIAGNOSTICO.md).

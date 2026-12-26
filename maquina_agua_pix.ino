@@ -153,8 +153,8 @@ const int           REINICIO_DIARIO_HORA  = 4;      // reinício preventivo às 
 const int           PULSOS_GARRAFAO       = 6;     // R$ 1,50 = 6 pulsos de R$ 0,25
 const unsigned long FILTRO_PULSO_MS       = 20;
 const unsigned long INTERVALO_CONSULTA_MS = 3000;
-const unsigned long RENOVAR_PEDIDO_MS     = 600000;  // 10 min: abre pedido novo SEM cancelar o anterior (nao derruba quem esta pagando)
-const unsigned long CANCELAR_ANTIGO_MS    = 600000;  // o pedido anterior so e cancelado 10 min depois de trocado
+const unsigned long RENOVAR_PEDIDO_MS     = 2100000; // 35 min: encerra o pedido atual e abre outro (o caixa so aceita um pedido ativo)
+const unsigned long CANCELAR_ANTIGO_MS    = 60000;   // pedido que nao aceitou cancelamento: tenta de novo a cada 1 min
 const unsigned long PIX_TROCA_PEDIDO_MS   = 60000;   // 1 min sem conseguir consultar o pedido = abre outro
 const unsigned long PIX_REINICIA_MS       = 300000;  // 5 min sem conexão com o Mercado Pago = reinicia a placa
 const unsigned long PIX_REINICIA_DE_NOVO_MS = 1800000; // se já reiniciou por isso e não resolveu, espera 30 min
@@ -212,7 +212,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "25/12/2026 - V16: diagnostico da maquina na pagina do app";
+const char* FIRMWARE_VERSAO = "25/12/2026 - V17: um pedido Pix de cada vez";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -657,7 +657,7 @@ char pixStatusAtual[24]   = "";     // V11: status do pedido na última consulta
 char pixUltimaConsulta[260] = "";   // V11: resposta crua (começo) da última consulta ao pedido
 volatile unsigned long pixUltimaConsultaMs = 0;
 
-bool usarValidade30min = true;   // se o Mercado Pago recusar, desliga sozinho e segue com o padrão
+bool usarValidade1h = true;   // se o Mercado Pago recusar, desliga sozinho e segue com o padrão
 
 String criarOrder() {
   String valor = valorPixTexto();
@@ -675,7 +675,7 @@ String criarOrder() {
   doc["external_reference"] = gerarChave();
   doc["config"]["qr"]["external_pos_id"] = MP_EXTERNAL_POS_ID;
   doc["config"]["qr"]["mode"] = "static";
-  if (usarValidade30min) doc["expiration_time"] = "PT30M";   // V14: pedido vale 30 min (pedido antigo não fica aberto no app do banco)
+  if (usarValidade1h) doc["expiration_time"] = "PT1H";   // V17: vale 1 h; a máquina troca antes, aos 35 min
   doc["transactions"]["payments"][0]["amount"] = valor;
   JsonObject item = doc["items"].add<JsonObject>();
   item["title"] = "Agua garrafao";
@@ -698,12 +698,12 @@ String criarOrder() {
     }
   }
   Serial.printf("Erro ao criar pedido (%d): %s\n", codigo, resposta.c_str());
-  if (codigo == 400 && usarValidade30min) {
-    // Mercado Pago recusou a validade de 30 min: tenta de novo na hora, sem ela (como a V6)
-    usarValidade30min = false;
-    Serial.println("Validade de 30 min recusada, usando o padrao do Mercado Pago.");
+  if (codigo == 400 && usarValidade1h) {
+    // Mercado Pago recusou a validade de 1 h: tenta de novo na hora, sem ela (como a V6)
+    usarValidade1h = false;
+    Serial.println("Validade de 1 h recusada, usando o padrao do Mercado Pago.");
     String id = criarOrder();
-    if (id == "") usarValidade30min = true;   // o erro não era a validade: volta a pedir 30 min
+    if (id == "") usarValidade1h = true;   // o erro não era a validade: volta a pedir 1 h
     return id;
   }
   pixUltimoCodigo = codigo;   // aparece na página, no cartão Sistema
@@ -736,6 +736,7 @@ bool cancelarOrder(const String& id) {
   WiFiClientSecure cliente; cliente.setInsecure(); cliente.setHandshakeTimeout(15);
   HTTPClient http; http.setConnectTimeout(10000); http.setTimeout(10000);
   http.begin(cliente, "https://api.mercadopago.com/v1/orders/" + id + "/cancel");
+  http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", String("Bearer ") + MP_ACCESS_TOKEN);
   http.addHeader("X-Idempotency-Key", gerarChave());
   int codigo = http.POST("");
@@ -789,20 +790,38 @@ void guardarAntigo(const String& id) {
   pedidosAntigos[MAX_ANTIGOS - 1] = id; antigoDesde[MAX_ANTIGOS - 1] = millis();
 }
 
+// O caixa (QR fixo) só aceita UM pedido ativo. Se um pedido antigo ficar aberto e terminar depois,
+// ele pode soltar o QR do caixa mesmo com o pedido novo aberto. Por isso a V17 encerra o antigo ANTES
+// de abrir outro e, se um antigo teimoso terminar depois, abre um pedido novo em seguida.
+bool refazerPedido = false;
+int encerrarPedido(const String& id) {       // 0 = continua aberto, 1 = terminou, 2 = foi pago
+  if (cancelarOrder(id)) return 1;
+  int recusa = pixCodigoFalha;
+  String st = consultarOrder(id, false);
+  if (st == "processed") return 2;
+  if (pedidoAcabou(st)) return 1;
+  if (st != "") anotarProblemaPix("cancelamento recusado", recusa);
+  return 0;
+}
 void olharAntigos() {                       // um por vez, a cada 15 s
   static unsigned long ultimaVez = 0; static int vez = 0;
   if (millis() - ultimaVez < 15000) return;
   for (int n = 0; n < MAX_ANTIGOS; n++) {
-    String& id = pedidosAntigos[vez]; unsigned long desde = antigoDesde[vez]; vez = (vez + 1) % MAX_ANTIGOS;
+    int k = vez; vez = (vez + 1) % MAX_ANTIGOS;
+    String& id = pedidosAntigos[k];
     if (id == "") continue;
     ultimaVez = millis();
     String st = consultarOrder(id, false);
+    bool fim = pedidoAcabou(st);
     if (st == "processed") {
       Serial.println("PIX PAGO (pedido anterior)!");
       portENTER_CRITICAL(&mux); pixPagos++; portEXIT_CRITICAL(&mux);
-      id = "";
-    } else if (pedidoAcabou(st)) id = "";
-    else if (st == "created" && millis() - desde > CANCELAR_ANTIGO_MS && cancelarOrder(id)) id = "";
+      fim = true;
+    } else if (st == "created" && millis() - antigoDesde[k] > CANCELAR_ANTIGO_MS) {
+      antigoDesde[k] = millis();
+      fim = cancelarOrder(id);
+    } else if (st == "" && millis() - antigoDesde[k] > 7200000UL) fim = true;   // 2 h sem resposta: já venceu
+    if (fim) { id = ""; refazerPedido = true; }
     return;
   }
 }
@@ -810,10 +829,9 @@ void olharAntigos() {                       // um por vez, a cada 15 s
 // Núcleo 0: internet lenta nunca atrasa o desligamento da água
 void tarefaPix(void*) {
   memPix.begin("mxagua", false);
-  // A cada ligada, abre um pedido Pix novo. O pedido antigo guardado na memória
-  // podia ficar travado e o QR abria sem valor.
+  // A cada ligada, encerra o pedido que ficou aberto antes de reiniciar e abre um novo.
   String orderId = "";
-  memPix.putString("order", "");
+  String pedidoDeAntes = memPix.getString("order", "");
   snprintf(pixUltimoProblema, sizeof pixUltimoProblema, "%s", memPix.getString("problema", "").c_str());
   if (memPix.getBytesLength("hist") == sizeof historico) memPix.getBytes("hist", historico, sizeof historico);
   for (int i = 0; i < HIST_MAX; i++) historico[i][HIST_TAM - 1] = 0;
@@ -821,7 +839,8 @@ void tarefaPix(void*) {
 
   unsigned long pedidoAbertoEm = 0;
   unsigned long consultaFalhaDesde = 0;    // 0 = a última consulta deu certo
-  int falhasCriar = 0, falhasCancelar = 0;
+  int falhasCriar = 0;
+  unsigned long tentouEncerrar = 0;
 
   for (;;) {
     batimentoPix = millis();
@@ -841,35 +860,48 @@ void tarefaPix(void*) {
       guardarHistorico(linha);
     }
 
-    // Abre pedido novo quando não há nenhum, ou quando o atual está preso
-    bool preso = orderId != "" &&
-                 ((consultaFalhaDesde && millis() - consultaFalhaDesde > PIX_TROCA_PEDIDO_MS) || falhasCancelar >= 2);
-    bool velho = orderId != "" && millis() - pedidoAbertoEm > RENOVAR_PEDIDO_MS;
-    if (orderId == "" || preso || velho) {
-      bool eraRenovacao = renovarPedido;
-      renovarPedido = false;
+    if (pedidoDeAntes != "") {
+      int fim = encerrarPedido(pedidoDeAntes);
+      if (fim == 0) guardarAntigo(pedidoDeAntes);
+      if (fim == 2) anotarProblemaPix("Pix pago durante o reinicio", 0);   // não solta água sozinha: pode não ter ninguém lá
+      pedidoDeAntes = ""; memPix.putString("order", "");
+      batimentoPix = millis();
+    }
+
+    // Troca o pedido atual: sempre encerra primeiro e só depois abre outro
+    bool preso = orderId != "" && consultaFalhaDesde && millis() - consultaFalhaDesde > PIX_TROCA_PEDIDO_MS;
+    bool obrigatoria = preso || renovarPedido || refazerPedido;
+    // na primeira hora troca a cada 10 min: pedidos esquecidos pela versão anterior ainda podem vencer e soltar o QR
+    unsigned long trocarEm = millis() < 3600000UL ? 600000UL : RENOVAR_PEDIDO_MS;
+    bool velho = orderId != "" && millis() - pedidoAbertoEm > trocarEm && millis() - tentouEncerrar > 60000;
+    if (orderId != "" && (obrigatoria || velho)) {
+      tentouEncerrar = millis();
+      int fim = encerrarPedido(orderId);
+      batimentoPix = millis();
+      if (fim == 2) { portENTER_CRITICAL(&mux); pixPagos++; portEXIT_CRITICAL(&mux); }
+      if (preso) anotarProblemaPix("consulta falhando, pedido trocado", pixCodigoFalha);
+      if (fim == 0 && obrigatoria) guardarAntigo(orderId);
+      // só pela idade e sem conseguir cancelar: deixa este vencer sozinho, para não haver dois abertos
+      if (fim != 0 || obrigatoria) { orderId = ""; memPix.putString("order", ""); }
+    }
+    if (orderId == "") {
+      renovarPedido = false; refazerPedido = false;
       String novo = criarOrder();
       if (novo == "") {
-        if (eraRenovacao) renovarPedido = true;
         pixCodigoFalha = pixUltimoCodigo;
         if (pixFalhandoDesde == 0) pixFalhandoDesde = max(1UL, millis());
         if (++falhasCriar == 3) anotarProblemaPix("nao abriu pedido novo", pixUltimoCodigo);
+        olharAntigos();
         // as primeiras tentativas são rápidas, para o QR não ficar sem pedido
         vTaskDelay(pdMS_TO_TICKS(falhasCriar <= 3 ? 2000 : 10000));
-        if (orderId == "") continue;       // com pedido preso, segue e tenta consultar de novo
-      } else {
-        if (preso) {
-          anotarProblemaPix(consultaFalhaDesde ? "consulta falhando, pedido trocado" : "pedido nao cancelava, pedido trocado", pixCodigoFalha);
-        }
-        if (orderId != "") guardarAntigo(orderId);
-        orderId = novo;
-        pedidoAbertoEm = millis();
-        pixPedidoAbertoMs = pedidoAbertoEm;
-        consultaFalhaDesde = 0;
-        falhasCriar = 0; falhasCancelar = 0;
-        memPix.putString("order", orderId);
-        snprintf(pixPedidoAtual, sizeof pixPedidoAtual, "%s", orderId.c_str());
+        continue;
       }
+      orderId = novo;
+      pedidoAbertoEm = millis();
+      pixPedidoAbertoMs = pedidoAbertoEm;
+      consultaFalhaDesde = 0; falhasCriar = 0;
+      memPix.putString("order", orderId);
+      snprintf(pixPedidoAtual, sizeof pixPedidoAtual, "%s", orderId.c_str());
       batimentoPix = millis();
     }
 
@@ -888,13 +920,8 @@ void tarefaPix(void*) {
       } else if (pedidoAcabou(status)) {
         Serial.println("Pedido Pix terminou (" + status + "), abrindo outro.");
         orderId = ""; memPix.putString("order", "");
-      } else if (renovarPedido) {
-        // o valor do Pix mudou na página: cancela o pedido com o valor antigo
-        Serial.println("Valor do Pix mudou, trocando o pedido.");
-        if (cancelarOrder(orderId)) { orderId = ""; memPix.putString("order", ""); }
-        else falhasCancelar++;             // confere se foi pago; na 2a falha abre outro assim mesmo
       }
-      if (orderId == "") { falhasCancelar = 0; continue; }   // abre o próximo na hora, sem esperar
+      if (orderId == "") continue;   // abre o próximo na hora, sem esperar
     }
     olharAntigos();
     vTaskDelay(pdMS_TO_TICKS(INTERVALO_CONSULTA_MS));
@@ -986,7 +1013,7 @@ void enviarStatus(const String& status, bool comDiagnostico) {
     char motivo[31]; snprintf(motivo, sizeof motivo, "%s", motivoReinicio.c_str());
     for (char* c = motivo; *c; c++) if (*c == ';' || *c == '#') *c = ',';
     int n = strlen(b);
-    snprintf(b + n, sizeof b - n, " #V16;%lu;%s;%lu;%d;%d;%s;%lu;%lu;%lu;%d;%.0f;%u;%d#",
+    snprintf(b + n, sizeof b - n, " #V17;%lu;%s;%lu;%d;%d;%s;%lu;%lu;%lu;%d;%.0f;%u;%d#",
       millis() / 1000, motivo, falha > 30 ? falha : 0UL, (int)pixCodigoFalha, (int)pixUltimoCodigo, pixStatusAtual,
       pixPedidoAbertoMs ? (millis() - pixPedidoAbertoMs) / 1000 : 0UL,
       (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getMinFreeHeap() / 1024),
