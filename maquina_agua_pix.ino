@@ -67,7 +67,7 @@
   - Blynk  (de Volodymyr Shymanskyy)
   Placa: "ESP32 Dev Module" (ESP32 comum)  ou  "ESP32S3 Dev Module" (ESP32-S3).
   TROCAR PARA A ESP32-S3: é o MESMO código. No Arduino IDE só escolha a placa
-  "ESP32S3 Dev Module", Flash Size 16MB, e grave. Os pinos mudam sozinhos:
+  "ESP32S3 Dev Module", Flash Size 16MB, PSRAM "OPI PSRAM" (placa N16R8), e grave. Os pinos mudam sozinhos:
   relé no GPIO 4 e moedeiro no GPIO 5. Depois ajuste tempo e valor pela página.
 
   ATENÇÃO: ainda não testado na bancada. Teste com uma lâmpada no lugar
@@ -91,8 +91,9 @@
 #include <Preferences.h>
 #include <hal/gpio_ll.h>
 #include <esp_task_wdt.h>
-#include <base64.h>
 #include <mbedtls/md5.h>
+
+struct Foto { uint8_t* dados = nullptr; int tam = 0; void soltar() { free(dados); dados = nullptr; tam = 0; } };   // foto da câmera na memória
 
 // ======================= CONFIGURAÇÕES FIXAS =======================
 
@@ -211,7 +212,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo e reinicio confirmado";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo reinicio confirmado, foto leve e memoria extra";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -459,16 +460,43 @@ static String paramDigest(const String& h, const String& key) {
   return j < 0 ? h.substring(i) : h.substring(i, j);
 }
 
-// Pede uma foto ao DVR e devolve em base64; "" se falhar.
+// A foto fica na memória uma vez só, do jeito que veio do DVR. Ela vira texto (base64) aos pedaços, na hora do envio.
+// Antes havia até 3 cópias ao mesmo tempo (mais de 150 KB) e faltava memória para a conexão do Pix.
+const uint32_t FOTO_SOBRA = 90000;           // memória que tem de sobrar livre com a foto carregada; se não sobrar, a venda vai sem foto
+
+class CorpoComFoto : public Stream {         // começo do JSON + foto em base64 + fim do JSON
+  const String& ini; const uint8_t* f; int n; const char* fim = "\"}"; int pos = 0;
+  int nB64() const { return (n + 2) / 3 * 4; }
+  char letra(int i) const {
+    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int g = i / 4 * 3, k = i % 4;
+    if (g + k > n) return '=';               // enchimento do fim
+    uint32_t v = (uint32_t)f[g] << 16 | (g + 1 < n ? f[g + 1] << 8 : 0) | (g + 2 < n ? f[g + 2] : 0);
+    return T[v >> (18 - 6 * k) & 63];
+  }
+public:
+  CorpoComFoto(const String& i, const uint8_t* dados, int tam) : ini(i), f(dados), n(tam) {}
+  int total() const { return ini.length() + nB64() + 2; }
+  int available() override { return total() - pos; }
+  int peek() override {
+    int i = pos, a = ini.length(), b = nB64();
+    return i < a ? (uint8_t)ini[i] : i < a + b ? letra(i - a) : i < total() ? fim[i - a - b] : -1;
+  }
+  int read() override { int c = peek(); if (c >= 0) pos++; return c; }
+  size_t readBytes(char* b, size_t q) override { size_t k = 0; while (k < q && pos < total()) b[k++] = read(); return k; }
+  size_t write(uint8_t) override { return 0; }
+};
+
+// Pede uma foto ao DVR; vazia se falhar.
 // Tenta a imagem pequena (canal x02) e, se falhar, a principal (canal x01).
 String fotoErro = "nenhuma venda ainda";   // aparece na página mxagua.local
-static String fotoDoCanal(const String& sufixo) {
+static Foto fotoDoCanal(const String& sufixo) {
   String uri = String("/ISAPI/Streaming/channels/") + String(DVR_CANAL) + sufixo + "/picture";
   String url = String("http://") + DVR_IP + uri;
   WiFiClient c; HTTPClient h; h.setTimeout(8000);
   const char* hdrs[] = {"WWW-Authenticate"};
   h.collectHeaders(hdrs, 1);
-  if (!h.begin(c, url)) { fotoErro = "nao conectou no DVR"; return ""; }
+  if (!h.begin(c, url)) { fotoErro = "nao conectou no DVR"; return Foto(); }
   int cod = h.GET();
   if (cod == 401) {
     String wa = h.header("WWW-Authenticate");
@@ -493,14 +521,16 @@ static String fotoDoCanal(const String& sufixo) {
   }
   if (cod != 200) {
     fotoErro = "DVR respondeu " + String(cod) + " no canal " + String(DVR_CANAL) + sufixo + (cod == 401 ? " (usuario/senha)" : (cod < 0 ? " (sem rede ate o DVR)" : ""));
-    Serial.println("Foto: " + fotoErro); h.end(); return "";
+    Serial.println("Foto: " + fotoErro); h.end(); return Foto();
   }
   const int MAXF = 60000;
   int len = h.getSize();                     // -1 quando o DVR nao informa o tamanho
-  if (len > MAXF) { fotoErro = "foto grande demais (" + String(len) + " bytes)"; h.end(); return ""; }
+  if (len > MAXF) { fotoErro = "foto grande demais (" + String(len) + " bytes)"; h.end(); return Foto(); }
   int cap = len > 0 ? len : MAXF;
+  if (!psramFound() && ESP.getFreeHeap() < cap + FOTO_SOBRA) {   // com a memória extra ligada a foto vai para ela
+    fotoErro = "pouca memoria, venda enviada sem foto"; h.end(); return Foto(); }
   uint8_t* buf = (uint8_t*)malloc(cap);
-  if (!buf) { fotoErro = "sem memoria para a foto"; h.end(); return ""; }
+  if (!buf) { fotoErro = "sem memoria para a foto"; h.end(); return Foto(); }
   WiFiClient* st = h.getStreamPtr(); int lidos = 0; unsigned long t0 = millis();
   while (lidos < cap && millis() - t0 < 8000) {
     int n = st->read(buf + lidos, cap - lidos);
@@ -510,16 +540,17 @@ static String fotoDoCanal(const String& sufixo) {
   }
   h.end();
   bool ok = len > 0 ? (lidos == len) : (lidos > 1000 && lidos < cap);
-  String b64 = ok ? base64::encode(buf, lidos) : "";
-  free(buf);
+  if (!ok) { free(buf); buf = nullptr; }
+  else if (lidos < cap) { uint8_t* menor = (uint8_t*)realloc(buf, lidos); if (menor) buf = menor; }
   fotoErro = ok ? "ok, " + String(lidos) + " bytes (canal " + String(DVR_CANAL) + sufixo + ")" : "foto incompleta (" + String(lidos) + " bytes)";
   Serial.println("Foto: " + fotoErro);
-  return b64;
+  Foto foto; foto.dados = buf; foto.tam = ok ? lidos : 0;
+  return foto;
 }
-String fotoCamera() {
-  if (!strlen(DVR_USUARIO)) { fotoErro = "DVR desligado no codigo"; return ""; }
-  String f = fotoDoCanal("02");
-  if (!f.length()) f = fotoDoCanal("01");
+Foto fotoCamera() {
+  if (!strlen(DVR_USUARIO)) { fotoErro = "DVR desligado no codigo"; return Foto(); }
+  Foto f = fotoDoCanal("02");
+  if (!f.tam) f = fotoDoCanal("01");
   return f;
 }
 
@@ -542,7 +573,8 @@ void tarefaRelatorio(void*) {
     if (xQueuePeek(filaVendas, &v, pdMS_TO_TICKS(300)) != pdTRUE) continue;
     if (WiFi.status() != WL_CONNECTED) { vTaskDelay(pdMS_TO_TICKS(5000)); continue; }
 
-    String foto = fotoCamera();
+    static bool semFoto = false;               // o envio com foto falhou: a próxima tentativa vai sem ela
+    Foto foto; if (!semFoto) foto = fotoCamera();
     WiFiClientSecure cliente; cliente.setInsecure();
     HTTPClient http; http.setTimeout(20000);
     http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
@@ -556,14 +588,14 @@ void tarefaRelatorio(void*) {
     d["segundos"] = v.segundos;
     d["quando"]   = v.quando;
     String corpo; serializeJson(d, corpo);
-    if (foto.length()) {                       // junta a foto sem duplicar na memória do JSON
-      corpo.remove(corpo.length() - 1);
-      corpo.reserve(corpo.length() + foto.length() + 12);
-      corpo += ",\"foto\":\""; corpo += foto; corpo += "\"}";
-    }
-    foto = "";
-
-    int codigo = http.POST(corpo);
+    int codigo;
+    if (foto.tam) {
+      corpo.remove(corpo.length() - 1); corpo += ",\"foto\":\"";
+      CorpoComFoto envio(corpo, foto.dados, foto.tam);
+      codigo = http.sendRequest("POST", &envio, envio.total());
+    } else codigo = http.POST(corpo);
+    semFoto = foto.tam > 0 && codigo != 200 && codigo != 302;
+    foto.soltar();
     http.end();
     // O Google responde 302 depois de gravar: também conta como sucesso
     if (codigo == 200 || codigo == 302) {
@@ -1509,6 +1541,7 @@ void paginaInicial() {
   h += "Chip: " + String(ESP.getChipModel()) + ", " + String(ESP.getCpuFreqMHz()) + " MHz<br>";
   h += "Temperatura do chip: " + String(temperatureRead(), 1) + " °C<br>";
   h += "Versão do programa: " + String(FIRMWARE_VERSAO) + "<br>";
+  h += "Memória extra (PSRAM): " + (psramFound() ? "ligada, " + String(ESP.getFreePsram() / 1024) + " KB livres" : String("desligada")) + "<br>";
   h += "Tensão de 5 V e 3,3 V da fonte: só com multímetro<br>";
   h += "IP: " + WiFi.localIP().toString() + "<br>";
   h += "Blynk (app): " + String(Blynk.connected() ? "conectado" : "desconectado") + "<br>";
