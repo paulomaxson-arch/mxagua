@@ -83,3 +83,20 @@ Cada venda guarda por quantos segundos a água foi liberada. O tempo do garrafã
 Com a página aberta e em uso, ela consulta a máquina a cada 1 segundo, e a máquina avisa sensor, botão e campainha na hora (precisa da "V20 ao vivo").
 
 Cada consulta gasta uma mensagem do plano do Blynk, que no grátis é de 100 mil por mês. Por isso a página volta a consultar a cada 10 segundos depois de 5 minutos sem toque, ou depois de 2.000 consultas no dia em cada aparelho. Escondida, ela não consulta.
+
+## Avisos no celular
+
+Chegam pelo Blynk, no evento "Reiniciou", que já existe. Não precisa criar nada. A máquina avisa quando:
+
+- o QR do Pix fica parado por 5 minutos (repete a cada 3 horas) e quando ele volta;
+- passa muitas horas sem vender. O padrão é 6 horas, muda na página do app, e 0 desliga. Só conta das 7h às 20h, no máximo 1 aviso por dia.
+
+Sem internet a máquina não consegue avisar. Nesse caso vale o aviso "Offline" do próprio Blynk.
+
+## Histórico
+
+A máquina guarda os 8 últimos reinícios, com data e motivo, e os 11 últimos eventos (QR parado, QR voltou, falta de venda, internet e Wi-Fi). Eles continuam guardados se faltar energia. A página busca quando você abre o quadro "Avisos e histórico".
+
+## Planilha
+
+No relatório, escolha o período e toque em "Baixar planilha deste período". O arquivo é montado no próprio aparelho.

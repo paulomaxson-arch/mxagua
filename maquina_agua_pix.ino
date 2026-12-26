@@ -211,7 +211,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V20 ao vivo: avisa o app na hora quando o sensor muda";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico e pagina ao vivo";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -304,6 +304,9 @@ volatile bool avisarReinicio = false;
 // Sem ninguém olhando ela não avisa cada movimento, para não gastar as mensagens do plano do Blynk.
 volatile unsigned long assistindoMs = 0;
 volatile bool mandarAgora = false;
+volatile bool pedirHistorico = false, testarAviso = false, salvarHoras = false;
+volatile int  horasSemVenda = 6;               // avisa depois de tantas horas sem vender (0 = não avisa); muda na página
+volatile uint32_t ultimaVendaEm = 0;           // hora da venda que acabou de sair (0 = nenhuma nova)
 volatile unsigned long reinicioPedidoMs = 0;   // V20: pedido de reinício feito pelo app (0 = nenhum)
 
 void reiniciarPor(const char* motivo) {
@@ -402,6 +405,7 @@ void registrarVenda(char tipo, uint32_t centavos, unsigned long ms) {
   v.quando = agora > 1700000000 ? (uint32_t)agora : 0;
   if (xQueueSend(filaVendas, &v, 0) != pdTRUE) Serial.println("Fila de vendas cheia!");
   filaGravar(v);
+  if ((tipo == 'M' || tipo == 'P') && v.quando) ultimaVendaEm = v.quando;
   contarDia(tipo, centavos);
   // monta o aviso: "Agua saiu: Moedas R$ 1,50" (o Blynk já mostra a hora)
   char txt[64];
@@ -1099,10 +1103,14 @@ BLYNK_WRITE(V0) {                 // Liberar garrafão
 BLYNK_WRITE(V5) {                 // V20: o app escreve "REINICIAR:<hora>" no pino do status
   String p = param.asStr();
   if (p.startsWith("ASSISTINDO:")) { assistindoMs = max(1UL, millis()); mandarAgora = true; return; }   // a página está aberta
-  if (!p.startsWith("REINICIAR:")) return;
-  long pedido = atol(p.c_str() + 10);
+  if (p.startsWith("HISTORICO:")) { pedirHistorico = true; return; }
+  bool testar = p.startsWith("TESTEAVISO:"), horas = p.startsWith("SEMVENDA:");   // SEMVENDA:<horas>:<hora do pedido>
+  if (!testar && !horas && !p.startsWith("REINICIAR:")) return;
+  long pedido = atol(p.c_str() + p.lastIndexOf(':') + 1);
   time_t agora = time(nullptr);
   if (agora < 1700000000 || labs((long)agora - pedido) > 120) return;   // pedido velho ou sem relógio: ignora
+  if (testar) { testarAviso = true; pedirHistorico = true; return; }
+  if (horas) { int h = atoi(p.c_str() + 9); if (h >= 0 && h <= 72) { horasSemVenda = h; salvarHoras = true; } pedirHistorico = true; return; }
   reinicioPedidoMs = max(1UL, millis());
 }
 BLYNK_WRITE(V4) {                 // Parar água
@@ -1185,15 +1193,135 @@ void enviarStatus(const String& status, bool comDiagnostico) {
     }
     // moedeiro: pulsos, segundos desde o último (-1 = nenhum) e pinos em BAIXO (1 moeda, 2 botão, 4 campainha)
     unsigned long ultimo = ultimoPulsoMs;
-    n = strlen(b); snprintf(b + n, sizeof b - n, ";%lu;%ld;%d;1#", totalMoedasPulsos, ultimo ? (long)((millis() - ultimo) / 1000) : -1L,
+    n = strlen(b); snprintf(b + n, sizeof b - n, ";%lu;%ld;%d;2#", totalMoedasPulsos, ultimo ? (long)((millis() - ultimo) / 1000) : -1L,
       (digitalRead(PINO_MOEDA) == LOW ? 1 : 0) + (digitalRead(PINO_BOTAO) == LOW ? 2 : 0) + (digitalRead(PINO_CAMPAINHA) == LOW ? 4 : 0));
     juntarHistorico(b, sizeof b);
   }
   Blynk.virtualWriteBinary(V5, b, strlen(b));   // textos longos não cabem no virtualWrite comum
 }
 
+// ---- V20: avisos no celular, histórico de reinícios e de eventos ----
+// Tudo daqui roda só na tarefa do Blynk. Os avisos usam o evento "reiniciou", que já existe no Blynk com notificação.
+struct Evento { uint32_t quando; char tipo; uint8_t livre; uint16_t n; };
+const int EV_REI = 8, EV_OUT = 11;
+Evento evReinicios[EV_REI] = {}, evOutros[EV_OUT] = {};
+const unsigned long QR_RUIM_AVISA_MS = 300000;      // QR parado por 5 min: avisa
+const unsigned long QR_RUIM_REPETE_MS = 10800000;   // continua parado: avisa de novo a cada 3 h
+const int LOJA_ABRE = 7, LOJA_FECHA = 20;           // só conta "sem venda" entre 7h e 20h
+uint32_t ultimaVendaSalva = 0, semVendaAvisado = 0;
+
+char codigoMotivo(const String& m) {
+  static const char* t[] = {"voltou a energia", "queda de tensao na fonte", "travou e o watchdog reiniciou", "erro no programa (reinicio automatico)",
+    "reinicio pelo programa", "motivo desconhecido", "Pix sem conexao com o Mercado Pago", "Wi-Fi ficou 10 min fora", "tarefa do Pix travou",
+    "tarefa do Blynk travou", "tarefa dos relatorios travou", "reinicio preventivo diario", "reinicio pelo aplicativo", "reinicio pelo botao da pagina"};
+  for (int i = 0; i < 14; i++) if (m == t[i]) return 'a' + i;
+  return 'z';
+}
+
+void guardarEvento(char tipo, unsigned n, bool reinicio) {
+  Evento* l = reinicio ? evReinicios : evOutros; int tam = reinicio ? EV_REI : EV_OUT;
+  memmove(l + 1, l, (tam - 1) * sizeof(Evento));
+  time_t agora = time(nullptr);
+  l[0] = Evento{agora > 1700000000 ? (uint32_t)agora : 0, tipo, 0, (uint16_t)(n > 9999 ? 9999 : n)};
+  Preferences p; p.begin("eventos", false); p.putBytes(reinicio ? "r" : "e", l, tam * sizeof(Evento)); p.end();
+}
+
+void carregarEventos() {
+  Preferences p; p.begin("eventos", false);
+  if (p.getBytesLength("r") == sizeof evReinicios) p.getBytes("r", evReinicios, sizeof evReinicios);
+  if (p.getBytesLength("e") == sizeof evOutros) p.getBytes("e", evOutros, sizeof evOutros);
+  horasSemVenda = p.getInt("h", 6); ultimaVendaSalva = p.getUInt("uv", 0); semVendaAvisado = p.getUInt("av", 0);
+  p.end();
+}
+
+void horaCurta(uint32_t quando, char* s, int tam) {   // DDMMHHMM; sem relógio = 00000000
+  time_t q = quando; struct tm t;
+  if (!quando || !localtime_r(&q, &t)) { snprintf(s, tam, "00000000"); return; }
+  strftime(s, tam, "%d%m%H%M", &t);
+}
+
+// Resposta ao pedido da página: HIST;horas;última venda;reinícios;eventos (no máximo 250 letras)
+void enviarHistorico() {
+  char b[251], q[12]; horaCurta(ultimaVendaSalva, q, sizeof q);
+  snprintf(b, sizeof b, "HIST;%d;%s;", (int)horasSemVenda, q);
+  for (int i = 0; i < EV_REI && evReinicios[i].tipo; i++) {
+    horaCurta(evReinicios[i].quando, q, sizeof q); int n = strlen(b); snprintf(b + n, sizeof b - n, "%s%c,", q, evReinicios[i].tipo);
+  }
+  strcat(b, ";");
+  for (int i = 0; i < EV_OUT && evOutros[i].tipo; i++) {
+    char um[20]; horaCurta(evOutros[i].quando, q, sizeof q); snprintf(um, sizeof um, "%s%c%u,", q, evOutros[i].tipo, (unsigned)evOutros[i].n);
+    if (strlen(b) + strlen(um) >= sizeof b) break;
+    strcat(b, um);
+  }
+  Blynk.virtualWriteBinary(V5, b, strlen(b));
+}
+
+int minutosAbertos(uint32_t de, uint32_t ate) {       // minutos entre as duas horas, só dentro do horário de venda
+  if (ate - de > 604800UL) de = ate - 604800UL;
+  int m = 0; struct tm t;
+  for (uint32_t x = de; x + 600 <= ate; x += 600) { time_t q = x; localtime_r(&q, &t); if (t.tm_hour >= LOJA_ABRE && t.tm_hour < LOJA_FECHA) m += 10; }
+  return m;
+}
+
+void cuidarAvisos() {                                  // chamada com o Blynk conectado
+  static unsigned long ultima = 0, ruimDesde = 0, avisadoEm = 0, bomDesde = 0, ultimoMinuto = 0;
+  static bool bootGuardado = false;
+  if (millis() - ultima < 1000) return;
+  if (millis() - ultima > 30000 && avisadoEm == 0) ruimDesde = 0;   // ficou sem internet no meio: recomeça a contar
+  ultima = millis();
+  time_t agora = time(nullptr); bool temHora = agora > 1700000000;
+  if (!bootGuardado && (temHora || millis() > 90000)) { bootGuardado = true; guardarEvento(codigoMotivo(motivoReinicio), 0, true); }
+  if (testarAviso) { testarAviso = false; Blynk.logEvent("reiniciou", "Teste: os avisos da MX Agua estao chegando no celular."); }
+  if (salvarHoras) { salvarHoras = false; Preferences p; p.begin("eventos", false); p.putInt("h", horasSemVenda); p.end(); }
+
+  // QR do Pix parado
+  bool ruim = pixCaixaCodigo == 404 || pixFalhandoDesde != 0;
+  if (!liberando) {
+    if (ruim) {
+      bomDesde = 0;
+      if (ruimDesde == 0) ruimDesde = max(1UL, millis());
+      if (millis() - ruimDesde > QR_RUIM_AVISA_MS && (avisadoEm == 0 || millis() - avisadoEm > QR_RUIM_REPETE_MS)) {
+        unsigned min = (millis() - ruimDesde) / 60000;
+        if (avisadoEm == 0) guardarEvento('x', min, false);
+        avisadoEm = max(1UL, millis());
+        Blynk.logEvent("reiniciou", String("ATENCAO: QR do Pix da MX Agua parado ha " + String(min) + " min").c_str());
+      }
+    } else if (ruimDesde != 0) {
+      if (bomDesde == 0) bomDesde = max(1UL, millis());
+      if (millis() - bomDesde > 60000) {               // 1 min bom seguido: voltou mesmo
+        if (avisadoEm != 0) {
+          unsigned min = (bomDesde - ruimDesde) / 60000;
+          guardarEvento('y', min, false);
+          Blynk.logEvent("reiniciou", String("QR do Pix da MX Agua voltou a funcionar (ficou " + String(min) + " min parado)").c_str());
+        }
+        ruimDesde = 0; avisadoEm = 0; bomDesde = 0;
+      }
+    }
+  }
+
+  // Muito tempo sem nenhuma venda (moeda ou Pix)
+  if (!temHora) return;
+  if (ultimaVendaEm != 0 || ultimaVendaSalva == 0) {
+    ultimaVendaSalva = ultimaVendaEm != 0 ? (uint32_t)ultimaVendaEm : (uint32_t)agora; ultimaVendaEm = 0;
+    Preferences p; p.begin("eventos", false); p.putUInt("uv", ultimaVendaSalva); p.end();
+  }
+  if (millis() - ultimoMinuto < 60000) return;
+  ultimoMinuto = millis();
+  struct tm t; localtime_r(&agora, &t);
+  if (horasSemVenda <= 0 || t.tm_hour < LOJA_ABRE || t.tm_hour >= LOJA_FECHA || (uint32_t)agora < ultimaVendaSalva) return;
+  bool jaAvisou = semVendaAvisado > ultimaVendaSalva && (uint32_t)agora - semVendaAvisado < 86400UL;   // no máximo 1 por dia
+  int m = minutosAbertos(ultimaVendaSalva, agora);
+  if (jaAvisou || m < horasSemVenda * 60) return;
+  semVendaAvisado = agora;
+  { Preferences p; p.begin("eventos", false); p.putUInt("av", semVendaAvisado); p.end(); }
+  guardarEvento('s', m / 60, false);
+  Blynk.logEvent("reiniciou", String("MX Agua: " + String(m / 60) + " h de funcionamento sem nenhuma venda").c_str());
+}
+
 void tarefaBlynk(void*) {
   Blynk.config(BLYNK_AUTH_TOKEN);
+  carregarEventos();
+  unsigned long historicoMs = 0;            // resposta do histórico no ar: segura o status por 4 s para a página ler
   unsigned long ultimoStatus = 0;
   unsigned long semInternetDesde = 0;
   bool jaConectou = false;
@@ -1210,6 +1338,7 @@ void tarefaBlynk(void*) {
         } else if (jaConectou && semInternetDesde && millis() - semInternetDesde > 60000) {
           unsigned long min = (millis() - semInternetDesde) / 60000;
           Blynk.logEvent("internet_voltou", String("MX Agua voltou a internet depois de " + String(min) + " min fora").c_str());
+          guardarEvento('v', min, false);
         }
         semInternetDesde = 0;
         jaConectou = true;
@@ -1226,6 +1355,9 @@ void tarefaBlynk(void*) {
         portEXIT_CRITICAL(&muxAviso);
         Blynk.logEvent("venda", txt);
       }
+      if (Blynk.connected()) cuidarAvisos();
+      if (pedirHistorico && Blynk.connected() && !liberando) { pedirHistorico = false; enviarHistorico(); historicoMs = max(1UL, millis()); }
+      if (historicoMs != 0 && (liberando || millis() - historicoMs > 4000)) { historicoMs = 0; mandarAgora = true; }
       // Economia de mensagens do Blynk (limite 100.000/mes): so envia o que mudou.
       // Agua saindo: status a cada 5 s (a tela conta os segundos sozinha). Parada: so quando muda.
       static bool ultLiberando = false;
@@ -1238,7 +1370,7 @@ void tarefaBlynk(void*) {
       int pinosAgora = (digitalRead(PINO_SENSOR) == LOW ? 1 : 0) + (digitalRead(PINO_BOTAO) == LOW ? 2 : 0) + (digitalRead(PINO_CAMPAINHA) == LOW ? 4 : 0);
       bool vendo = assistindoMs != 0 && millis() - assistindoMs < 90000UL;
       bool aoVivo = mandarAgora || (vendo && !liberando && pinosAgora != pinosEnviados && millis() - ultimoStatus >= 1000);
-      if (Blynk.connected() && (liberando != ultLiberando || aoVivo || millis() - ultCheck > 1000)) {
+      if (Blynk.connected() && historicoMs == 0 && (liberando != ultLiberando || aoVivo || millis() - ultCheck > 1000)) {
         ultCheck = millis();
         String s;
         if (liberando) {
@@ -1277,6 +1409,7 @@ void tarefaBlynk(void*) {
             (ultimoAvisoWifi == 0 || millis() - ultimoAvisoWifi > 3600000UL)) {
           ultimoAvisoWifi = millis();
           Blynk.logEvent("wifi_fraco", String("Sinal Wi-Fi da MX Agua fraco: " + String(WiFi.RSSI()) + " dBm").c_str());
+          guardarEvento('w', abs((int)WiFi.RSSI()), false);
         }
       } else {
         wifiFracoDesde = 0;
