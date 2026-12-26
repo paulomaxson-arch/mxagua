@@ -50,6 +50,7 @@ A máquina envia os dados sozinha, a cada 10 minutos ou quando algo importante m
 | preso ... | O pedido continua aberto, mas o Mercado Pago não deixou cancelar. A máquina abre outro e continua conferindo este. O motivo completo aparece em "Última recusa de cancelamento", na página da máquina. |
 | Pix pago durante o reinicio | Um pagamento entrou enquanto a máquina reiniciava. A água não foi liberada: confira com o cliente. |
 | preso in_store_order_delete_error | O pedido não estava mais no caixa. É esperado aparecer logo depois que um pedido antigo termina; a máquina abre outro na hora. |
+| caixa vazio, QR reposto | A máquina viu o caixa vazio e pôs um pedido novo. O QR volta sozinho em segundos. |
 | ligou: ... | A máquina foi ligada ou reiniciou, com o motivo. |
 
 A placa guarda os 6 últimos, mesmo sem energia. O app mostra os que couberem no envio, do mais novo para o mais velho.
@@ -59,7 +60,7 @@ A placa guarda os 6 últimos, mesmo sem energia. O app mostra os que couberem no
 1. Abra o diagnóstico e tire um print **antes** de desligar a máquina.
 2. Desligue e ligue a máquina.
 
-**Histórico:** em 25/12/2026 o QR ficou inválido com o pedido `created` e a consulta respondendo HTTP 200. Religar a máquina abriu um pedido novo e o QR voltou. A V16 trocava o pedido a cada 10 minutos, mas o QR voltou a ficar inválido com um pedido recém-aberto. Na V17, o pedido que dava QR inválido em dois bancos era o mesmo que o Mercado Pago recusava cancelar (erro 400), embora continuasse `created`. O motivo da recusa era `in_store_order_delete_error`, sem pagamento em andamento. Causa provável, em teste na V19: quando um pedido antigo termina, o Mercado Pago esvazia o caixa mesmo que já exista um pedido novo nele. A V19 acompanha os antigos até o fim e põe um pedido novo no caixa assim que um deles termina.
+**Histórico:** em 25/12/2026 o QR ficou inválido com o pedido `created` e a consulta respondendo HTTP 200. Religar a máquina abriu um pedido novo e o QR voltou. A V16 trocava o pedido a cada 10 minutos, mas o QR voltou a ficar inválido com um pedido recém-aberto. Na V17, o pedido que dava QR inválido em dois bancos era o mesmo que o Mercado Pago recusava cancelar (erro 400), embora continuasse `created`. O motivo da recusa era `in_store_order_delete_error`, sem pagamento em andamento. Causa, repetida em caixas de teste do Mercado Pago em 26/12/2026: quando um pedido antigo vence ou é cancelado, o Mercado Pago esvazia o caixa mesmo que já exista um pedido novo nele. O novo continua `created`, mas o QR dá inválido e o cancelamento volta com esse erro. A V20 confere o caixa a cada 10 segundos e, se ele estiver vazio, abre outro pedido na hora.
 
 ## Configuração no Blynk
 

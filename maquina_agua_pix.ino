@@ -211,7 +211,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V19: refaz o QR quando um pedido antigo termina";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20: confere o caixa e repoe o QR em segundos";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -713,11 +713,9 @@ String criarOrder() {
   return "";
 }
 
-char pixConta[24] = "", pixCaixa[260] = "";   // V19: o que está no caixa (só leitura, para diagnóstico)
-void olharCaixa() {
-  static unsigned long ultima = 0;
-  if (pixConta[0] == 0 || (ultima && millis() - ultima < 30000)) return;
-  ultima = millis();
+char pixConta[24] = "", pixCaixa[260] = "";   // V19: o que está no caixa (só leitura)
+int lerCaixa() {                       // 200 = tem pedido no caixa, 404 = caixa vazio (o QR dá inválido)
+  if (pixConta[0] == 0) return 0;
   WiFiClientSecure cliente; cliente.setInsecure(); cliente.setHandshakeTimeout(15);
   HTTPClient http; http.setConnectTimeout(10000); http.setTimeout(10000);
   http.begin(cliente, String("https://api.mercadopago.com/instore/qr/seller/collectors/") + pixConta + "/pos/" + MP_EXTERNAL_POS_ID + "/orders");
@@ -728,6 +726,7 @@ void olharCaixa() {
   struct tm t; char q[12] = "";
   if (getLocalTime(&t, 10)) strftime(q, sizeof q, "%H:%M:%S", &t);
   snprintf(pixCaixa, sizeof pixCaixa, "%s HTTP %d: %.220s", q, codigo, resposta.c_str());
+  return codigo;
 }
 
 String consultarOrder(const String& id, bool principal = true) {
@@ -822,11 +821,10 @@ void guardarAntigo(const String& id) {
   pedidosAntigos[MAX_ANTIGOS - 1] = id; antigoDesde[MAX_ANTIGOS - 1] = millis();
 }
 
-// O QR fixo é do CAIXA, e o caixa guarda um pedido só. Quando um pedido antigo termina (vence, é pago ou
-// cancelado), o Mercado Pago parece esvaziar o caixa, mesmo que já houvesse um pedido novo nele: o novo
-// continua "created", mas o QR dá inválido e o cancelamento dele volta in_store_order_delete_error.
-// Por isso a V19 acompanha os antigos até o fim, não cancela nenhum deles e, quando um termina,
-// põe um pedido novo no caixa na mesma hora.
+// O QR fixo é do CAIXA, e o caixa guarda um pedido só. Quando um pedido antigo vence ou é cancelado, o
+// Mercado Pago ESVAZIA o caixa, mesmo que já houvesse um pedido novo nele: o novo continua "created",
+// mas o QR dá inválido e o cancelamento dele volta in_store_order_delete_error (repetido em caixas de
+// teste em 26/12/2026). A V20 confere o próprio caixa e, se ele estiver vazio, abre outro pedido na hora.
 bool refazerPedido = false;
 int encerrarPedido(const String& id) {       // 0 = continua aberto, 1 = terminou, 2 = foi pago
   if (cancelarOrder(id)) return 1;
@@ -863,6 +861,20 @@ void olharAntigos() {                       // um por vez, a cada volta
 }
 
 // Núcleo 0: internet lenta nunca atrasa o desligamento da água
+bool caixaVazio = false;
+// Confere o caixa a cada 10 s. Se vier vazio, confere de novo na volta seguinte antes de trocar o pedido.
+void vigiarCaixa(unsigned long pedidoAbertoEm) {
+  static unsigned long ultima = 0; static int vazias = 0; static bool jaViu = false;
+  if (millis() - pedidoAbertoEm < 5000) { vazias = 0; return; }   // pedido recém-aberto
+  if (vazias == 0 && ultima && millis() - ultima < 10000) return;
+  ultima = millis();
+  int codigo = lerCaixa();
+  batimentoPix = millis();
+  if (codigo == 200) { jaViu = true; vazias = 0; }
+  else if (codigo == 404 && jaViu) { if (++vazias >= 2) { vazias = 0; caixaVazio = true; } }
+  else vazias = 0;                     // sem resposta: não dá para afirmar nada
+}
+
 void tarefaPix(void*) {
   memPix.begin("mxagua", false);
   // A cada ligada, encerra o pedido que ficou aberto antes de reiniciar e abre um novo.
@@ -907,6 +919,11 @@ void tarefaPix(void*) {
     bool preso = orderId != "" && consultaFalhaDesde && millis() - consultaFalhaDesde > PIX_TROCA_PEDIDO_MS;
     bool obrigatoria = preso || renovarPedido || refazerPedido;
     bool velho = orderId != "" && millis() - pedidoAbertoEm > RENOVAR_PEDIDO_MS;
+    if (orderId != "" && caixaVazio) {   // o pedido saiu do QR: guarda para conferir pagamento e abre outro
+      anotarProblemaPix("caixa vazio, QR reposto", 404);
+      guardarAntigo(orderId);
+      orderId = ""; memPix.putString("order", "");
+    }
     if (orderId != "" && (obrigatoria || velho)) {
       int fim = encerrarPedido(orderId);
       batimentoPix = millis();
@@ -916,7 +933,7 @@ void tarefaPix(void*) {
       orderId = ""; memPix.putString("order", "");
     }
     if (orderId == "") {
-      renovarPedido = false; refazerPedido = false;
+      renovarPedido = false; refazerPedido = false; caixaVazio = false;
       String novo = criarOrder();
       if (novo == "") {
         pixCodigoFalha = pixUltimoCodigo;
@@ -955,7 +972,7 @@ void tarefaPix(void*) {
       if (orderId == "") continue;   // abre o próximo na hora, sem esperar
     }
     olharAntigos();
-    olharCaixa();
+    vigiarCaixa(pedidoAbertoEm);
     vTaskDelay(pdMS_TO_TICKS(INTERVALO_CONSULTA_MS));
   }
 }
@@ -1045,7 +1062,7 @@ void enviarStatus(const String& status, bool comDiagnostico) {
     char motivo[31]; snprintf(motivo, sizeof motivo, "%s", motivoReinicio.c_str());
     for (char* c = motivo; *c; c++) if (*c == ';' || *c == '#') *c = ',';
     int n = strlen(b);
-    snprintf(b + n, sizeof b - n, " #V19;%lu;%s;%lu;%d;%d;%s;%lu;%lu;%lu;%d;%.0f;%u;%d#",
+    snprintf(b + n, sizeof b - n, " #V20;%lu;%s;%lu;%d;%d;%s;%lu;%lu;%lu;%d;%.0f;%u;%d#",
       millis() / 1000, motivo, falha > 30 ? falha : 0UL, (int)pixCodigoFalha, (int)pixUltimoCodigo, pixStatusAtual,
       pixPedidoAbertoMs ? (millis() - pixPedidoAbertoMs) / 1000 : 0UL,
       (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getMinFreeHeap() / 1024),
