@@ -212,7 +212,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo reinicio confirmado, foto leve e memoria extra";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo, reinicio confirmado, foto leve, memoria extra e cliente na frente";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -305,6 +305,7 @@ volatile bool avisarReinicio = false;
 // Quando alguém está com a página do app aberta, a placa avisa sensor, botão e campainha na hora.
 // Sem ninguém olhando ela não avisa cada movimento, para não gastar as mensagens do plano do Blynk.
 volatile unsigned long assistindoMs = 0;
+volatile unsigned long presencaMs = 0;       // último movimento visto pelo sensor (0 = nenhum)
 volatile bool mandarAgora = false;
 volatile bool pedirHistorico = false, testarAviso = false, salvarHoras = false;
 volatile int  horasSemVenda = 6;               // avisa depois de tantas horas sem vender (0 = não avisa); muda na página
@@ -663,6 +664,7 @@ bool          acesaPeloSensor = false;
 unsigned long ultimoMovimento = 0;
 
 void cuidarLampada() {
+  if (digitalRead(PINO_SENSOR) == LOW) presencaMs = max(1UL, millis());   // o Pix não troca o pedido com cliente na frente
   if (lampadaPedido >= 0) { lampadaSet(lampadaPedido == 1); lampadaPedido = -1; acesaPeloSensor = false; }
 
   int fase = lampadaAuto ? faseLampada() : -1;
@@ -907,6 +909,12 @@ void carregarReposicoes() {
 // mas o QR dá inválido e o cancelamento dele volta in_store_order_delete_error (repetido em caixas de
 // teste em 26/12/2026). A V20 confere o próprio caixa e, se ele estiver vazio, abre outro pedido na hora.
 bool refazerPedido = false;
+
+// Com cliente na frente do sensor a máquina não troca o pedido, para não cancelar o pagamento no meio.
+// Vale até 1 min depois do último movimento. O pedido vence em 15 min: aos 13,5 min troca de qualquer jeito.
+// QR vazio é reposto mesmo com cliente na frente, senão ele não consegue pagar.
+const unsigned long PRESENCA_SEGURA_MS = 60000, PEDIDO_LIMITE_MS = 810000;
+bool temCliente() { unsigned long p = presencaMs; return p != 0 && (long)(millis() - p) < (long)PRESENCA_SEGURA_MS; }
 int encerrarPedido(const String& id) {       // 0 = continua aberto, 1 = terminou, 2 = foi pago
   if (cancelarOrder(id)) return 1;
   int recusa = pixCodigoFalha;
@@ -943,11 +951,11 @@ void olharAntigos() {                       // um por vez, a cada volta
 
 // Núcleo 0: internet lenta nunca atrasa o desligamento da água
 bool caixaVazio = false;
-// Confere o caixa a cada 10 s. Se vier vazio, confere de novo na volta seguinte antes de trocar o pedido.
+// Confere o caixa a cada poucos segundos. Se vier vazio, confere de novo na volta seguinte antes de trocar o pedido.
 void vigiarCaixa(unsigned long pedidoAbertoEm) {
   static unsigned long ultima = 0; static int vazias = 0; static bool jaViu = false;
   if (millis() - pedidoAbertoEm < 5000) { vazias = 0; return; }   // pedido recém-aberto
-  if (vazias == 0 && ultima && millis() - ultima < 10000) return;
+  if (vazias == 0 && ultima && millis() - ultima < 3000) return;
   ultima = millis();
   int codigo = lerCaixa();
   batimentoPix = millis();
@@ -999,8 +1007,10 @@ void tarefaPix(void*) {
 
     // Troca o pedido atual: sempre encerra primeiro e só depois abre outro
     bool preso = orderId != "" && consultaFalhaDesde && millis() - consultaFalhaDesde > PIX_TROCA_PEDIDO_MS;
-    bool obrigatoria = preso || renovarPedido || refazerPedido;
-    bool velho = orderId != "" && millis() - pedidoAbertoEm > RENOVAR_PEDIDO_MS;
+    unsigned long idadePedido = millis() - pedidoAbertoEm;
+    bool esperaCliente = temCliente() && idadePedido < PEDIDO_LIMITE_MS;
+    bool obrigatoria = preso || renovarPedido || (refazerPedido && !esperaCliente);
+    bool velho = orderId != "" && idadePedido > RENOVAR_PEDIDO_MS && !esperaCliente;
     if (orderId != "" && caixaVazio) {   // o pedido saiu do QR: guarda para conferir pagamento e abre outro
       anotarProblemaPix("caixa vazio, QR reposto", 404);
       anotarReposicao("caixa estava vazio");
@@ -1103,7 +1113,7 @@ String cartaoQr() {
          "- Nenhum venceu nem foi cancelado: o caixa continuou normal.<br>"
          "- Pedido novo colocado no caixa vazio: o caixa voltou ao normal.<br><br>"
          "<b>O que a máquina faz</b><br>"
-         "Confere o caixa a cada 10 s. Se estiver vazio, abre outro pedido. "
+         "Confere o caixa a cada poucos segundos. Se estiver vazio, abre outro pedido. "
          "Os pedidos anteriores continuam sendo conferidos, para não perder pagamento.</details>"
          "<details><summary><b>O que significa cada aviso</b></summary>"
          "- caixa estava vazio / caixa vazio, QR reposto: a máquina viu o QR parado e consertou. Não é defeito.<br>"

@@ -6,7 +6,7 @@ Antes de compilar, troque os valores marcados com SEU_, SUA_, IP_DO_DVR, usuario
 
 ## Versão atual: V20 (26/12/2026)
 
-- Confere o caixa do Mercado Pago a cada 10 segundos e repõe o QR quando ele fica vazio.
+- Confere o caixa do Mercado Pago a cada poucos segundos e repõe o QR quando ele fica vazio.
 - Funciona também para pedidos abertos antes de a máquina religar.
 - Manda o quadro do QR e a situação do moedeiro para a página do app e aceita o pedido de reinício feito por ela.
 - A aba Sistema mostra se o QR está valendo, as últimas reposições, os últimos problemas e a explicação da falha.
