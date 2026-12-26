@@ -4,7 +4,13 @@ Código da máquina de água com moedeiro e Pix (Mercado Pago), para ESP32-S3.
 
 Antes de compilar, troque os valores marcados com SEU_, SUA_, IP_DO_DVR, usuario_do_dvr e senha_do_dvr.
 
-## Versão atual: V17
+## Versão atual: V18 (26/12/2026, em teste)
+
+- Troca o pedido Pix a cada 5 minutos, mesmo quando o Mercado Pago recusa o cancelamento.
+- Continua conferindo os pedidos anteriores para não perder pagamento.
+- Mostra na página o motivo completo da última recusa.
+
+## V17
 
 - Um pedido Pix de cada vez: encerra o anterior antes de abrir outro, inclusive ao ligar.
 - Troca o pedido a cada 35 minutos (10 na primeira hora). Cada pedido vale 1 hora.

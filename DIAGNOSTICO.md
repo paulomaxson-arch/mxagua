@@ -10,7 +10,7 @@ A máquina envia os dados sozinha, a cada 10 minutos ou quando algo importante m
 |---|---|
 | Pix | "Funcionando" ou "FALHANDO há X min". Só acusa falha depois de 30 segundos. |
 | Pedido do Pix | Situação do pedido aberto no Mercado Pago (tabela abaixo). |
-| Pedido aberto há | Idade do pedido. O normal é até cerca de 35 minutos (10 na primeira hora depois de ligar), porque a máquina troca sozinha. |
+| Pedido aberto há | Idade do pedido. O normal é até cerca de 5 minutos, porque a máquina troca sozinha. |
 | Última criação de pedido | "OK" ou o código do erro (tabela abaixo). |
 | Ligada há | Tempo desde o último reinício. |
 | Motivo do último reinício | Por que a placa reiniciou. "Reinicio preventivo diario" (4 h da manhã) é normal. |
@@ -47,7 +47,7 @@ A máquina envia os dados sozinha, a cada 10 minutos ou quando algo importante m
 | nao abriu pedido novo | Três tentativas seguidas de abrir pedido falharam. A máquina continua tentando. |
 | consulta falhando, pedido trocado | A máquina ficou 1 minuto sem conseguir consultar o pedido e abriu outro. |
 | pedido nao cancelava, pedido trocado | O Mercado Pago recusou o cancelamento e a máquina abriu outro pedido. |
-| cancelamento recusado | O Mercado Pago não deixou cancelar o pedido. A máquina tenta de novo ou espera ele vencer. |
+| preso ... | O pedido continua aberto, mas o Mercado Pago não deixou cancelar. A máquina abre outro e continua conferindo este. O motivo completo aparece em "Última recusa de cancelamento", na página da máquina. |
 | Pix pago durante o reinicio | Um pagamento entrou enquanto a máquina reiniciava. A água não foi liberada: confira com o cliente. |
 | ligou: ... | A máquina foi ligada ou reiniciou, com o motivo. |
 
@@ -58,7 +58,7 @@ A placa guarda os 6 últimos, mesmo sem energia. O app mostra os que couberem no
 1. Abra o diagnóstico e tire um print **antes** de desligar a máquina.
 2. Desligue e ligue a máquina.
 
-**Histórico:** em 25/12/2026 o QR ficou inválido com o pedido `created` e a consulta respondendo HTTP 200. Religar a máquina abriu um pedido novo e o QR voltou. A V16 trocava o pedido a cada 10 minutos, mas o QR voltou a ficar inválido com um pedido recém-aberto. Causa provável, ainda em teste: o caixa do Mercado Pago só aceita um pedido ativo, e um pedido antigo que terminava depois soltava o QR. A V17 encerra o pedido antigo antes de abrir outro.
+**Histórico:** em 25/12/2026 o QR ficou inválido com o pedido `created` e a consulta respondendo HTTP 200. Religar a máquina abriu um pedido novo e o QR voltou. A V16 trocava o pedido a cada 10 minutos, mas o QR voltou a ficar inválido com um pedido recém-aberto. Na V17, o pedido que dava QR inválido em dois bancos era o mesmo que o Mercado Pago recusava cancelar (erro 400), embora continuasse `created`. A causa ainda está em investigação; a V18 troca o pedido a cada 5 minutos mesmo com a recusa e mostra o motivo completo.
 
 ## Configuração no Blynk
 
