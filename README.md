@@ -8,6 +8,7 @@ Antes de compilar, troque os valores marcados com SEU_, SUA_, IP_DO_DVR, usuario
 
 - Confere o caixa do Mercado Pago a cada 10 segundos e repõe o QR quando ele fica vazio.
 - Funciona também para pedidos abertos antes de a máquina religar.
+- A aba Sistema mostra se o QR está valendo, as últimas reposições, os últimos problemas e a explicação da falha.
 
 ## V19
 

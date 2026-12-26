@@ -211,7 +211,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V20: confere o caixa e repoe o QR em segundos";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20 corrigida: confere o caixa, repoe o QR e explica em Sistema";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
@@ -714,6 +714,7 @@ String criarOrder() {
 }
 
 char pixConta[24] = "", pixCaixa[260] = "";   // V19: o que está no caixa (só leitura)
+volatile int pixCaixaCodigo = 0; volatile unsigned long pixCaixaMs = 0;   // V20: última conferência do caixa
 int lerCaixa() {                       // 200 = tem pedido no caixa, 404 = caixa vazio (o QR dá inválido)
   if (pixConta[0] == 0) return 0;
   WiFiClientSecure cliente; cliente.setInsecure(); cliente.setHandshakeTimeout(15);
@@ -726,6 +727,7 @@ int lerCaixa() {                       // 200 = tem pedido no caixa, 404 = caixa
   struct tm t; char q[12] = "";
   if (getLocalTime(&t, 10)) strftime(q, sizeof q, "%H:%M:%S", &t);
   snprintf(pixCaixa, sizeof pixCaixa, "%s HTTP %d: %.220s", q, codigo, resposta.c_str());
+  pixCaixaCodigo = codigo; pixCaixaMs = millis();
   return codigo;
 }
 
@@ -821,6 +823,25 @@ void guardarAntigo(const String& id) {
   pedidosAntigos[MAX_ANTIGOS - 1] = id; antigoDesde[MAX_ANTIGOS - 1] = millis();
 }
 
+// V20: quantas vezes o QR foi reposto e quando (fica guardado mesmo se a máquina desligar)
+const int REPO_MAX = 8, REPO_TAM = 48;
+char reposicoes[REPO_MAX][REPO_TAM] = {};
+volatile uint32_t repoTotal = 0, repoDesdeLigar = 0;
+void anotarReposicao(const char* motivo) {   // só é chamada pela tarefa do Pix
+  struct tm t; char q[20] = "sem relogio";
+  if (getLocalTime(&t, 10)) strftime(q, sizeof q, "%d/%m %H:%M:%S", &t);
+  memmove(reposicoes[1], reposicoes[0], (REPO_MAX - 1) * REPO_TAM);
+  snprintf(reposicoes[0], REPO_TAM, "%s - %s", q, motivo);
+  repoTotal = repoTotal + 1; repoDesdeLigar = repoDesdeLigar + 1;
+  memPix.putBytes("repo", reposicoes, sizeof reposicoes);
+  memPix.putUInt("repoN", repoTotal);
+}
+void carregarReposicoes() {
+  repoTotal = memPix.getUInt("repoN", 0);
+  if (memPix.getBytesLength("repo") == sizeof reposicoes) memPix.getBytes("repo", reposicoes, sizeof reposicoes);
+  for (int i = 0; i < REPO_MAX; i++) reposicoes[i][REPO_TAM - 1] = 0;
+}
+
 // O QR fixo é do CAIXA, e o caixa guarda um pedido só. Quando um pedido antigo vence ou é cancelado, o
 // Mercado Pago ESVAZIA o caixa, mesmo que já houvesse um pedido novo nele: o novo continua "created",
 // mas o QR dá inválido e o cancelamento dele volta in_store_order_delete_error (repetido em caixas de
@@ -883,6 +904,7 @@ void tarefaPix(void*) {
   snprintf(pixUltimoProblema, sizeof pixUltimoProblema, "%s", memPix.getString("problema", "").c_str());
   if (memPix.getBytesLength("hist") == sizeof historico) memPix.getBytes("hist", historico, sizeof historico);
   for (int i = 0; i < HIST_MAX; i++) historico[i][HIST_TAM - 1] = 0;
+  carregarReposicoes();
   bool anotarBoot = motivoReinicio != "reinicio preventivo diario";   // o das 4h é normal, não é problema
 
   unsigned long pedidoAbertoEm = 0;
@@ -921,10 +943,12 @@ void tarefaPix(void*) {
     bool velho = orderId != "" && millis() - pedidoAbertoEm > RENOVAR_PEDIDO_MS;
     if (orderId != "" && caixaVazio) {   // o pedido saiu do QR: guarda para conferir pagamento e abre outro
       anotarProblemaPix("caixa vazio, QR reposto", 404);
+      anotarReposicao("caixa estava vazio");
       guardarAntigo(orderId);
       orderId = ""; memPix.putString("order", "");
     }
     if (orderId != "" && (obrigatoria || velho)) {
+      if (refazerPedido) anotarReposicao("pedido antigo terminou");
       int fim = encerrarPedido(orderId);
       batimentoPix = millis();
       if (fim == 2) { portENTER_CRITICAL(&mux); pixPagos++; portEXIT_CRITICAL(&mux); }
@@ -975,6 +999,63 @@ void tarefaPix(void*) {
     vigiarCaixa(pedidoAbertoEm);
     vTaskDelay(pdMS_TO_TICKS(INTERVALO_CONSULTA_MS));
   }
+}
+
+// V20: tudo sobre o QR do Pix, em português simples, na aba Sistema
+String referenciaDe(const char* resposta) {
+  const char* a = strstr(resposta, "\"external_reference\":\"");
+  if (!a) return "";
+  a += 22;
+  String ref = "";
+  while (*a && *a != '"' && ref.length() < 48) ref += *a++;
+  return ref;
+}
+String cartaoQr() {
+  unsigned long agora = millis(), conferido = pixCaixaMs, aberto = pixPedidoAbertoMs;
+  int codigo = pixCaixaCodigo;
+  String h = "<div class='card'><b>QR do Pix (caixa do Mercado Pago)</b><br>";
+  h += "QR agora: <b>";
+  if (conferido == 0) h += "ainda não conferido (espere uns 15 s)";
+  else if (codigo == 200) h += "VALENDO";
+  else if (codigo == 404) h += "VAZIO, a máquina está repondo";
+  else h += "sem resposta do Mercado Pago (código " + String(codigo) + ")";
+  h += "</b><br>";
+  if (conferido) h += "Caixa conferido há: " + String((agora - conferido) / 1000) + " s<br>";
+  String noCaixa = referenciaDe(pixCaixa), daMaquina = referenciaDe(pixUltimaConsulta);
+  if (codigo == 200 && noCaixa != "" && daMaquina != "")
+    h += "O pedido do caixa é o da máquina: " + String(noCaixa == daMaquina ? "sim" : "não (se continuar assim por 30 s, tire uma foto)") + "<br>";
+  if (aberto) h += "Pedido atual aberto há: " + String((agora - aberto) / 1000) + " s (a máquina troca aos " + String(RENOVAR_PEDIDO_MS / 1000) + " s; ele vale 900 s)<br>";
+  h += "QR reposto sozinho: " + String((unsigned long)repoDesdeLigar) + " vez(es) desde que ligou, " + String((unsigned long)repoTotal) + " no total<br>";
+  h += "<b>Últimas reposições</b><br>";
+  if (!reposicoes[0][0]) h += "nenhuma ainda<br>";
+  for (int i = 0; i < REPO_MAX && reposicoes[i][0]; i++) h += String(reposicoes[i]) + "<br>";
+  h += "<b>Últimos problemas e reinícios</b><br>";
+  if (!historico[0][0]) h += "nenhum<br>";
+  for (int i = 0; i < HIST_MAX && historico[i][0]; i++) { String c = historico[i]; c.replace("<", "&lt;"); h += c + "<br>"; }
+  h += F("<details><summary><b>Por que o QR ficava inválido</b></summary>"
+         "O QR colado na máquina é fixo e aponta para um caixa do Mercado Pago, que guarda um pedido por vez.<br>"
+         "Quando um pedido antigo vence ou é cancelado, o Mercado Pago esvazia o caixa, mesmo que já exista um pedido novo nele. "
+         "O pedido novo continua como \"created\", mas o banco diz que o QR é inválido.<br>"
+         "Religar resolvia porque a máquina abria outro pedido.<br><br>"
+         "<b>Teste de 26/12/2026, em caixas de teste do Mercado Pago</b><br>"
+         "- Pedido antigo venceu: o caixa ficou vazio.<br>"
+         "- Pedido antigo foi cancelado: o caixa ficou vazio.<br>"
+         "- Nenhum venceu nem foi cancelado: o caixa continuou normal.<br>"
+         "- Pedido novo colocado no caixa vazio: o caixa voltou ao normal.<br><br>"
+         "<b>O que a máquina faz</b><br>"
+         "Confere o caixa a cada 10 s. Se estiver vazio, abre outro pedido. "
+         "Os pedidos anteriores continuam sendo conferidos, para não perder pagamento.</details>"
+         "<details><summary><b>O que significa cada aviso</b></summary>"
+         "- caixa estava vazio / caixa vazio, QR reposto: a máquina viu o QR parado e consertou. Não é defeito.<br>"
+         "- pedido antigo terminou: a máquina abriu outro pedido para o QR não parar.<br>"
+         "- preso in_store_order_delete_error: o Mercado Pago não cancelou um pedido que já tinha saído do caixa. É esperado.<br>"
+         "- consulta falhando ou nao abriu pedido novo: internet ou Mercado Pago fora do ar.<br>"
+         "- ligou: motivo de a máquina ter reiniciado.</details>"
+         "<details><summary><b>Se o QR der inválido</b></summary>"
+         "1. Espere 30 segundos e escaneie de novo.<br>"
+         "2. Se continuar, tire uma foto desta página antes de religar.<br>"
+         "3. Depois religue a máquina.</details></div>");
+  return h;
 }
 
 // ---------------- Blynk (acesso de qualquer lugar) ----------------
@@ -1208,6 +1289,7 @@ void paginaInicial() {
   char tempoLigada[40];
   snprintf(tempoLigada, sizeof tempoLigada, "%lud %02luh %02lum %02lus", seg / 86400, (seg % 86400) / 3600, (seg % 3600) / 60, seg % 60);
   unsigned long agora = millis();
+  h += cartaoQr();
   h += "<div class='card'><b>Sistema</b><br>";
   h += "Ligada há: " + String(tempoLigada) + "<br>";
   h += "Pix: último pedido criado no Mercado Pago = " + String(pixUltimoCodigo == 0 ? String("nenhuma tentativa ainda") : (pixUltimoCodigo == 200 || pixUltimoCodigo == 201 ? String("OK") : String("ERRO HTTP ") + String(pixUltimoCodigo))) + "<br>";
