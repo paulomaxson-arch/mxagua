@@ -1,3 +1,5 @@
+// COPIA SEM SENHAS, so para consulta. NAO grave na placa: ela ficaria sem Wi-Fi.
+#error "COPIA SEM SENHAS: nao grave na placa. Use o arquivo COMPLETO, enviado na conversa. Se ja preencheu tudo, apague esta linha."
 /*
   MX Água — Moedeiro + Pix na mesma ESP32 (substitui o Sonoff)
   ----------------------------------------------------------------
@@ -212,7 +214,7 @@ struct Venda {
 QueueHandle_t filaVendas;
 
 // Versão do programa (aparece na página, na seção Sistema)
-const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo, reinicio confirmado, foto leve, memoria extra, motivo da recusa e QR sem bola de neve";
+const char* FIRMWARE_VERSAO = "26/12/2026 - V20 com avisos no celular, historico, pagina ao vivo, reinicio confirmado, foto leve, memoria extra, motivo da recusa e QR sem bola de neve, completo";
 
 // Histórico curto de eventos (aparece na página, na seção Últimos eventos)
 const int LOG_MAX = 12;
